@@ -1,0 +1,6 @@
+{
+  "name": "Acervo Cine",
+  "description": "Biblioteca de filmes para PC que escaneia seus HDs locais e cataloga automaticamente capas, sinopses, elenco e fichas técnicas pela internet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

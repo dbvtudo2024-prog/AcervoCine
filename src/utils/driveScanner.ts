@@ -1,0 +1,256 @@
+import type { ScannedVideoFile } from '../types/movie';
+import { isSampleOrExtraFile, isVideoFileName } from './filenameParser';
+
+function makeDeterministicId(driveId: string, relativePath: string): string {
+  const input = `${driveId}::${relativePath.toLowerCase()}`;
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `mov_${(hash >>> 0).toString(36)}`;
+}
+
+export function makeDriveId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+  return `drv_${slug || 'disco'}`;
+}
+
+export async function scanDirectoryHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  driveId: string,
+  driveName: string,
+  onFoundCount?: (count: number, currentFolder: string) => void
+): Promise<ScannedVideoFile[]> {
+  const results: ScannedVideoFile[] = [];
+
+  async function walk(dirHandle: FileSystemDirectoryHandle, prefix: string): Promise<void> {
+    const anyDir = dirHandle as unknown as {
+      values: () => AsyncIterable<FileSystemHandle>;
+    };
+
+    for await (const entry of anyDir.values()) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === 'directory') {
+        // Skip hidden or system folders
+        if (
+          entry.name.startsWith('.') ||
+          entry.name === '$RECYCLE.BIN' ||
+          entry.name === 'System Volume Information'
+        ) {
+          continue;
+        }
+        onFoundCount?.(results.length, relPath);
+        await walk(entry as FileSystemDirectoryHandle, relPath);
+      } else if (entry.kind === 'file') {
+        if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) {
+          continue;
+        }
+        const fileHandle = entry as FileSystemFileHandle;
+        const file = await fileHandle.getFile();
+        results.push({
+          id: makeDeterministicId(driveId, relPath),
+          driveId,
+          driveName,
+          relativePath: relPath,
+          fileName: entry.name,
+          fileSizeBytes: file.size,
+          lastModified: file.lastModified,
+          file,
+          fileHandle,
+        });
+        onFoundCount?.(results.length, prefix || driveName);
+      }
+    }
+  }
+
+  await walk(rootHandle, '');
+  return results;
+}
+
+export function scanFileList(fileList: FileList | File[]): {
+  driveId: string;
+  driveName: string;
+  files: ScannedVideoFile[];
+} {
+  const arr = Array.from(fileList);
+  const firstRel = (arr[0] as File & { webkitRelativePath?: string })?.webkitRelativePath || '';
+  const rootFolder = firstRel.includes('/') ? firstRel.split('/')[0] : 'Pasta Selecionada';
+  const driveId = makeDriveId(rootFolder);
+
+  const files: ScannedVideoFile[] = [];
+  for (const file of arr) {
+    const relPath =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    if (!isVideoFileName(file.name) || isSampleOrExtraFile(relPath)) {
+      continue;
+    }
+    files.push({
+      id: makeDeterministicId(driveId, relPath),
+      driveId,
+      driveName: rootFolder,
+      relativePath: relPath,
+      fileName: file.name,
+      fileSizeBytes: file.size,
+      lastModified: file.lastModified,
+      file,
+    });
+  }
+
+  return { driveId, driveName: rootFolder, files };
+}
+
+function readAllEntries(
+  reader: FileSystemDirectoryReader
+): Promise<FileSystemEntry[]> {
+  return new Promise((resolve) => {
+    const collected: FileSystemEntry[] = [];
+    const readNext = () => {
+      reader.readEntries((batch) => {
+        if (batch.length === 0) {
+          resolve(collected);
+        } else {
+          collected.push(...batch);
+          readNext();
+        }
+      });
+    };
+    readNext();
+  });
+}
+
+export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
+  driveId: string;
+  driveName: string;
+  files: ScannedVideoFile[];
+}> {
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items
+    .map((item) => item.webkitGetAsEntry?.() ?? null)
+    .filter((entry): entry is FileSystemEntry => entry !== null);
+
+  if (entries.length === 0) {
+    return scanFileList(dataTransfer.files);
+  }
+
+  const rootName =
+    entries.length === 1 && entries[0].isDirectory ? entries[0].name : 'Arquivos Arrastados';
+  const driveId = makeDriveId(rootName);
+  const files: ScannedVideoFile[] = [];
+
+  async function walkEntry(entry: FileSystemEntry, prefix: string): Promise<void> {
+    const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory) {
+      const dirEntry = entry as FileSystemDirectoryEntry;
+      const children = await readAllEntries(dirEntry.createReader());
+      for (const child of children) {
+        await walkEntry(child, relPath);
+      }
+    } else if (entry.isFile) {
+      if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) return;
+      const fileEntry = entry as FileSystemFileEntry;
+      const file = await new Promise<File>((resolve, reject) =>
+        fileEntry.file(resolve, reject)
+      );
+      files.push({
+        id: makeDeterministicId(driveId, relPath),
+        driveId,
+        driveName: rootName,
+        relativePath: relPath,
+        fileName: entry.name,
+        fileSizeBytes: file.size,
+        lastModified: file.lastModified,
+        file,
+      });
+    }
+  }
+
+  for (const entry of entries) {
+    await walkEntry(entry, '');
+  }
+
+  return { driveId, driveName: rootName, files };
+}
+
+export function createSampleDriveScan(): {
+  driveId: string;
+  driveName: string;
+  files: ScannedVideoFile[];
+} {
+  const driveName = 'HD Externo D: (Exemplo)';
+  const driveId = 'drv_exemplo_hd';
+  const now = Date.now();
+
+  const sampleList = [
+    {
+      relativePath: 'Ficção Científica/Interestelar (2014)/Interstellar.2014.2160p.4K.UHD.BluRay.x265.HDR.Dual.Audio.mkv',
+      fileSizeBytes: 24_850_000_000,
+    },
+    {
+      relativePath: 'Ficção Científica/Blade Runner 2049/Blade.Runner.2049.2017.1080p.BluRay.x264.DTS-HD.mkv',
+      fileSizeBytes: 14_320_000_000,
+    },
+    {
+      relativePath: 'Cinema Brasileiro/Cidade.de.Deus.2002.1080p.WEB-DL.DDP5.1.mp4',
+      fileSizeBytes: 6_450_000_000,
+    },
+    {
+      relativePath: 'Cinema Brasileiro/O.Auto.da.Compadecida.2000.1080p.Remux.mkv',
+      fileSizeBytes: 9_120_000_000,
+    },
+    {
+      relativePath: 'Suspense & Drama/Parasita.2019.1080p.BluRay.x265.Legendado.mkv',
+      fileSizeBytes: 8_740_000_000,
+    },
+    {
+      relativePath: 'Clássicos/O.Poderoso.Chefao.1972.2160p.4K.BluRay.x265.Dual.Audio.mkv',
+      fileSizeBytes: 28_400_000_000,
+    },
+    {
+      relativePath: 'Animação/A.Viagem.de.Chihiro.2001.1080p.BluRay.Dual.Audio.mkv',
+      fileSizeBytes: 7_810_000_000,
+    },
+    {
+      relativePath: 'Ação/Mad.Max.Fury.Road.2015.2160p.4K.UHD.Atmos.mkv',
+      fileSizeBytes: 21_600_000_000,
+    },
+    {
+      relativePath: 'Séries/Breaking Bad/Temporada 01/Breaking.Bad.S01E01.Piloto.1080p.BluRay.x265.mkv',
+      fileSizeBytes: 2_350_000_000,
+    },
+    {
+      relativePath: 'Séries/Breaking Bad/Temporada 01/Breaking.Bad.S01E02.O.Gato.no.Saco.1080p.BluRay.x265.mkv',
+      fileSizeBytes: 2_140_000_000,
+    },
+    {
+      relativePath: 'Séries/Breaking Bad/Temporada 02/Breaking.Bad.S02E01.Sete.Trinta.e.Sete.1080p.BluRay.x265.mkv',
+      fileSizeBytes: 2_210_000_000,
+    },
+    {
+      relativePath: 'Séries/The Last of Us/The.Last.of.Us.S01E01.Quando.Estiver.Perdido.na.Escuridao.2160p.WEB-DL.mkv',
+      fileSizeBytes: 4_820_000_000,
+    },
+    {
+      relativePath: 'Séries/The Last of Us/The.Last.of.Us.S01E02.Infectados.2160p.WEB-DL.mkv',
+      fileSizeBytes: 4_190_000_000,
+    },
+  ];
+
+  const files: ScannedVideoFile[] = sampleList.map((item, idx) => {
+    const fileName = item.relativePath.split('/').pop() ?? item.relativePath;
+    return {
+      id: makeDeterministicId(driveId, item.relativePath),
+      driveId,
+      driveName,
+      relativePath: item.relativePath,
+      fileName,
+      fileSizeBytes: item.fileSizeBytes,
+      lastModified: now - idx * 86_400_000,
+    };
+  });
+
+  return { driveId, driveName, files };
+}
