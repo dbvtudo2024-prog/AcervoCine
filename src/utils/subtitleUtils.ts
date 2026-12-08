@@ -9,7 +9,7 @@ export interface LoadedSubtitleTrack {
 
 export interface EmbeddedTrackInfo {
   trackNumber: number;
-  kind: 'audio' | 'subtitle';
+  kind: 'video' | 'audio' | 'subtitle';
   codecId: string;
   language: string;
   name: string;
@@ -299,10 +299,10 @@ export async function inspectMkvTracks(file: File): Promise<EmbeddedTrackInfo[]>
           cPos = valStart + valLen;
         }
 
-        if (trackType === 2 || trackType === 17) {
+        if (trackType === 1 || trackType === 2 || trackType === 17) {
           results.push({
             trackNumber,
-            kind: trackType === 2 ? 'audio' : 'subtitle',
+            kind: trackType === 1 ? 'video' : trackType === 2 ? 'audio' : 'subtitle',
             codecId,
             language: language || 'und',
             name,

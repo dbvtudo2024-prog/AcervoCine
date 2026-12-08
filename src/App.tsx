@@ -57,6 +57,7 @@ import {
   getDirectoryHandle,
   getPlayableFile,
   getPlayableSubtitles,
+  normalizeRelativePathForDrive,
   saveDirectoryHandle,
   saveDrive,
   saveFileHandle,
@@ -660,6 +661,14 @@ export default function App() {
 
       const wasEmptyLibrary = itemsRef.current.length === 0;
       const existingMap = new Map(itemsRef.current.map((m) => [m.id, m]));
+      const existingByNormPath = new Map<string, MovieEntry>();
+      const existingByNameSize = new Map<string, MovieEntry>();
+      for (const m of itemsRef.current) {
+        const norm = normalizeRelativePathForDrive(m.relativePath, m.driveName || driveName).toLowerCase();
+        existingByNormPath.set(`${m.driveId}::${norm}`, m);
+        existingByNameSize.set(`${m.fileName.toLowerCase()}::${m.fileSizeBytes}`, m);
+      }
+
       const now = Date.now();
       const mergedEntries: MovieEntry[] = [];
       const toCatalog: MovieEntry[] = [];
@@ -668,11 +677,22 @@ export default function App() {
 
       for (const sf of scannedFiles) {
         totalBytes += sf.fileSizeBytes;
+        const sfNormPath = normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase();
+        const existing =
+          existingMap.get(sf.id) ??
+          existingByNormPath.get(`${driveId}::${sfNormPath}`) ??
+          existingByNameSize.get(`${sf.fileName.toLowerCase()}::${sf.fileSizeBytes}`);
+        const canonicalId = existing ? existing.id : sf.id;
+
         if (sf.file) {
-          setSessionFile(sf.id, sf.file);
+          setSessionFile(canonicalId, sf.file, {
+            driveId,
+            driveName,
+            relativePath: sf.relativePath,
+          });
         }
         if (sf.fileHandle) {
-          await saveFileHandle(sf.id, sf.fileHandle);
+          await saveFileHandle(canonicalId, sf.fileHandle);
         }
         if (sf.subtitleFiles && sf.subtitleFiles.length > 0) {
           const subFiles = sf.subtitleFiles
@@ -682,14 +702,13 @@ export default function App() {
             .map((s) => s.fileHandle)
             .filter((h): h is FileSystemFileHandle => Boolean(h));
           if (subFiles.length > 0) {
-            setSessionSubtitles(sf.id, subFiles);
+            setSessionSubtitles(canonicalId, subFiles);
           }
           if (subHandles.length > 0) {
-            await saveSubtitleHandles(sf.id, subHandles);
+            await saveSubtitleHandles(canonicalId, subHandles);
           }
         }
 
-        const existing = existingMap.get(sf.id);
         const parsed = parseMovieFilename(sf.fileName, sf.relativePath);
 
         if (existing) {
@@ -701,6 +720,9 @@ export default function App() {
           const refreshed: MovieEntry = shouldReclassifyToSeries
             ? {
                 ...existing,
+                driveId,
+                driveName,
+                relativePath: sf.relativePath,
                 mediaType: 'series',
                 seriesKey: makeSeriesKey(parsed.parsedTitle),
                 seasonNumber: parsed.seasonNumber ?? 1,
@@ -717,6 +739,9 @@ export default function App() {
               }
             : {
                 ...existing,
+                driveId,
+                driveName,
+                relativePath: sf.relativePath,
                 franchise:
                   existing.franchiseVersion === 5
                     ? existing.franchise
@@ -743,7 +768,7 @@ export default function App() {
           const seriesKey =
             parsed.mediaType === 'series' ? makeSeriesKey(parsed.parsedTitle) : null;
           const entry: MovieEntry = {
-            id: sf.id,
+            id: canonicalId,
             driveId,
             driveName,
             relativePath: sf.relativePath,
@@ -836,23 +861,43 @@ export default function App() {
 
       if (playerMovieRef.current) {
         const activePlayer = playerMovieRef.current;
+        const activeNorm = normalizeRelativePathForDrive(
+          activePlayer.relativePath,
+          activePlayer.driveName
+        ).toLowerCase();
         const matchedFile =
+          scannedFiles.find((sf) => sf.id === activePlayer.id) ??
           scannedFiles.find(
             (sf) =>
-              sf.id === activePlayer.id ||
-              sf.relativePath.toLowerCase() === activePlayer.relativePath.toLowerCase()
+              normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase() === activeNorm
+          ) ??
+          scannedFiles.find(
+            (sf) =>
+              sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase() &&
+              sf.fileSizeBytes === activePlayer.fileSizeBytes
           ) ??
           scannedFiles.find(
             (sf) => sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase()
           );
-        if (matchedFile?.file) {
-          setSessionFile(activePlayer.id, matchedFile.file);
-          setPlayerFile(matchedFile.file);
+        const matchedLiveFile =
+          matchedFile?.file ??
+          (matchedFile?.fileHandle ? await matchedFile.fileHandle.getFile().catch(() => null) : null);
+
+        if (matchedLiveFile) {
+          setSessionFile(activePlayer.id, matchedLiveFile, {
+            driveId,
+            driveName,
+            relativePath: matchedFile?.relativePath ?? activePlayer.relativePath,
+          });
+          setPlayerFile(matchedLiveFile);
         } else {
           const restored = await getPlayableFile(
             activePlayer.id,
             activePlayer.driveId,
-            activePlayer.relativePath
+            activePlayer.relativePath,
+            activePlayer.driveName,
+            activePlayer.fileName,
+            activePlayer.fileSizeBytes
           );
           if (restored) setPlayerFile(restored);
         }
@@ -1007,7 +1052,10 @@ export default function App() {
         if (perm !== 'granted') {
           perm = await permHandle.requestPermission({ mode: 'read' });
         }
-        if (perm !== 'granted') return;
+        if (perm !== 'granted') {
+          await handleScanDirectoryHandle();
+          return;
+        }
       }
 
       setScanningLabel(`Reescaneando "${drive.name}"...`);
@@ -1242,7 +1290,14 @@ export default function App() {
 
   const handlePlayMedia = async (entry: MovieEntry) => {
     const [file, subs] = await Promise.all([
-      getPlayableFile(entry.id, entry.driveId, entry.relativePath),
+      getPlayableFile(
+        entry.id,
+        entry.driveId,
+        entry.relativePath,
+        entry.driveName,
+        entry.fileName,
+        entry.fileSizeBytes
+      ),
       getPlayableSubtitles(entry.id, entry.driveId, entry.relativePath),
     ]);
     setPlayerSubtitles(subs);
@@ -2719,7 +2774,18 @@ export default function App() {
           setPlayerSubtitles([]);
         }}
         onSelectLocalFile={(movieId, file) => {
-          setSessionFile(movieId, file);
+          const targetMovie = itemsRef.current.find((m) => m.id === movieId) ?? playerMovie;
+          setSessionFile(
+            movieId,
+            file,
+            targetMovie
+              ? {
+                  driveId: targetMovie.driveId,
+                  driveName: targetMovie.driveName,
+                  relativePath: targetMovie.relativePath,
+                }
+              : undefined
+          );
           setPlayerFile(file);
         }}
         onReconnectFolder={() => {

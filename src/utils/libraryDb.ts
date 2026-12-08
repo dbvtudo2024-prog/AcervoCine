@@ -7,12 +7,36 @@ const STORE_MOVIES = 'movies';
 const STORE_DRIVES = 'drives';
 const STORE_HANDLES = 'handles';
 
-// Ephemeral in-memory map for <input webkitdirectory> / Drag&Drop File objects during the active session
+// Ephemeral in-memory maps for File objects during the active session
 const sessionFileMap = new Map<string, File>();
+const sessionFileByPathMap = new Map<string, File>();
+const sessionFileByNameSizeMap = new Map<string, File>();
+const sessionFileByNameMap = new Map<string, File>();
 const sessionSubtitleMap = new Map<string, File[]>();
 
-export function setSessionFile(movieId: string, file: File): void {
+export function normalizeRelativePathForDrive(relativePath: string, driveName?: string): string {
+  const clean = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (driveName) {
+    const prefix = `${driveName}/`;
+    if (clean.toLowerCase().startsWith(prefix.toLowerCase())) {
+      return clean.slice(prefix.length);
+    }
+  }
+  return clean;
+}
+
+export function setSessionFile(
+  movieId: string,
+  file: File,
+  meta?: { driveId?: string; driveName?: string; relativePath?: string }
+): void {
   sessionFileMap.set(movieId, file);
+  sessionFileByNameSizeMap.set(`${file.name.toLowerCase()}::${file.size}`, file);
+  sessionFileByNameMap.set(file.name.toLowerCase(), file);
+  if (meta?.driveId && meta?.relativePath) {
+    const norm = normalizeRelativePathForDrive(meta.relativePath, meta.driveName).toLowerCase();
+    sessionFileByPathMap.set(`${meta.driveId}::${norm}`, file);
+  }
 }
 
 export function setSessionSubtitles(movieId: string, files: File[]): void {
@@ -150,6 +174,66 @@ export async function saveSubtitleHandles(
   await txPromise(STORE_HANDLES, 'readwrite', (store) => store.put(handles, `subs:${movieId}`));
 }
 
+async function resolveFileFromDirParts(
+  dirHandle: FileSystemDirectoryHandle,
+  parts: string[]
+): Promise<FileSystemFileHandle | null> {
+  if (parts.length === 0) return null;
+  try {
+    let currentDir = dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      currentDir = await currentDir.getDirectoryHandle(parts[i]);
+    }
+    return await currentDir.getFileHandle(parts[parts.length - 1]);
+  } catch {
+    return null;
+  }
+}
+
+async function findFileHandleByNameInDir(
+  dirHandle: FileSystemDirectoryHandle,
+  fileName: string,
+  fileSizeBytes?: number,
+  depth = 0
+): Promise<FileSystemFileHandle | null> {
+  if (depth > 5) return null;
+  const targetLower = fileName.toLowerCase();
+  const iterDir = dirHandle as unknown as {
+    values: () => AsyncIterable<FileSystemHandle>;
+  };
+
+  try {
+    for await (const entry of iterDir.values()) {
+      if (entry.kind === 'file') {
+        if (entry.name.toLowerCase() === targetLower) {
+          const fh = entry as FileSystemFileHandle;
+          if (!fileSizeBytes) return fh;
+          const f = await fh.getFile();
+          if (f.size === fileSizeBytes) return fh;
+        }
+      } else if (entry.kind === 'directory') {
+        if (
+          entry.name.startsWith('.') ||
+          entry.name === '$RECYCLE.BIN' ||
+          entry.name === 'System Volume Information'
+        ) {
+          continue;
+        }
+        const nested = await findFileHandleByNameInDir(
+          entry as FileSystemDirectoryHandle,
+          fileName,
+          fileSizeBytes,
+          depth + 1
+        );
+        if (nested) return nested;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function getPlayableSubtitles(
   movieId: string,
   driveId?: string,
@@ -194,7 +278,8 @@ export async function getPlayableSubtitles(
         if (perm !== 'granted') return [];
       }
 
-      const parts = relativePath.split('/').filter(Boolean);
+      const norm = normalizeRelativePathForDrive(relativePath, dirHandle.name);
+      const parts = norm.split('/').filter(Boolean);
       const videoName = (parts[parts.length - 1] || '').toLowerCase();
       const videoStem = videoName.replace(/\.[^.]+$/, '');
       let parentDir = dirHandle;
@@ -230,10 +315,38 @@ export async function getPlayableSubtitles(
 export async function getPlayableFile(
   movieId: string,
   driveId?: string,
-  relativePath?: string
+  relativePath?: string,
+  driveName?: string,
+  fileName?: string,
+  fileSizeBytes?: number
 ): Promise<File | null> {
   const sessionFile = sessionFileMap.get(movieId);
   if (sessionFile) return sessionFile;
+
+  if (driveId && relativePath) {
+    const norm = normalizeRelativePathForDrive(relativePath, driveName).toLowerCase();
+    const byPath = sessionFileByPathMap.get(`${driveId}::${norm}`);
+    if (byPath) {
+      sessionFileMap.set(movieId, byPath);
+      return byPath;
+    }
+  }
+
+  if (fileName && fileSizeBytes) {
+    const byNameSize = sessionFileByNameSizeMap.get(`${fileName.toLowerCase()}::${fileSizeBytes}`);
+    if (byNameSize) {
+      sessionFileMap.set(movieId, byNameSize);
+      return byNameSize;
+    }
+  }
+
+  if (fileName) {
+    const byName = sessionFileByNameMap.get(fileName.toLowerCase());
+    if (byName) {
+      sessionFileMap.set(movieId, byName);
+      return byName;
+    }
+  }
 
   try {
     const handle = await getFileHandle(movieId);
@@ -250,12 +363,12 @@ export async function getPlayableFile(
         }
         if (state === 'granted') {
           const file = await handle.getFile();
-          sessionFileMap.set(movieId, file);
+          setSessionFile(movieId, file, { driveId, driveName, relativePath });
           return file;
         }
       } else {
         const file = await handle.getFile();
-        sessionFileMap.set(movieId, file);
+        setSessionFile(movieId, file, { driveId, driveName, relativePath });
         return file;
       }
     }
@@ -279,16 +392,27 @@ export async function getPlayableFile(
           if (state !== 'granted') return null;
         }
 
-        const parts = relativePath.split('/').filter(Boolean);
-        let currentDir = dirHandle;
-        for (let i = 0; i < parts.length - 1; i++) {
-          currentDir = await currentDir.getDirectoryHandle(parts[i]);
+        const norm = normalizeRelativePathForDrive(relativePath, dirHandle.name);
+        const normParts = norm.split('/').filter(Boolean);
+        const rawParts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+
+        let targetFileHandle =
+          (await resolveFileFromDirParts(dirHandle, normParts)) ??
+          (await resolveFileFromDirParts(dirHandle, rawParts));
+
+        if (!targetFileHandle && rawParts.length > 1) {
+          targetFileHandle = await resolveFileFromDirParts(dirHandle, rawParts.slice(1));
         }
-        const targetFileHandle = await currentDir.getFileHandle(parts[parts.length - 1]);
-        await saveFileHandle(movieId, targetFileHandle);
-        const file = await targetFileHandle.getFile();
-        sessionFileMap.set(movieId, file);
-        return file;
+        if (!targetFileHandle && fileName) {
+          targetFileHandle = await findFileHandleByNameInDir(dirHandle, fileName, fileSizeBytes);
+        }
+
+        if (targetFileHandle) {
+          await saveFileHandle(movieId, targetFileHandle);
+          const file = await targetFileHandle.getFile();
+          setSessionFile(movieId, file, { driveId, driveName, relativePath });
+          return file;
+        }
       }
     } catch {
       return null;

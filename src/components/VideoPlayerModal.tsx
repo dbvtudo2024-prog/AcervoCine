@@ -60,6 +60,7 @@ export function VideoPlayerModal({
 }: VideoPlayerModalProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState(false);
+  const [playbackErrorDetail, setPlaybackErrorDetail] = useState<string>('');
   const [copied, setCopied] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState(false);
   const [showAudioFlagTip, setShowAudioFlagTip] = useState(false);
@@ -86,6 +87,7 @@ export function VideoPlayerModal({
 
   useEffect(() => {
     setPlaybackError(false);
+    setPlaybackErrorDetail('');
     setAudioTracks([]);
     setEmbeddedTracks([]);
     setShowAudioFlagTip(false);
@@ -440,12 +442,38 @@ export function VideoPlayerModal({
         <div className="bg-black aspect-video flex items-center justify-center">
           {objectUrl && !playbackError ? (
             <video
+              key={objectUrl}
               ref={videoRef}
               src={objectUrl}
               controls
               autoPlay
+              playsInline
+              preload="metadata"
               onLoadedMetadata={syncAudioTracks}
-              onError={() => setPlaybackError(true)}
+              onError={() => {
+                const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
+                const audioCodecs = embeddedTracks
+                  .filter((t) => t.kind === 'audio')
+                  .map((t) => t.codecId.replace(/^A_/, ''))
+                  .filter(Boolean);
+                const errCode = videoRef.current?.error?.code;
+                const hints: string[] = [];
+                if (videoCodec.includes('HEVC') || videoCodec.includes('H265')) {
+                  hints.push('vídeo em HEVC/x265');
+                } else if (videoCodec) {
+                  hints.push(`vídeo ${videoCodec.replace(/^V_/, '')}`);
+                }
+                if (audioCodecs.length > 0) {
+                  hints.push(`áudio ${audioCodecs.join('/')}`);
+                }
+                const codecNote = hints.length > 0 ? ` (${hints.join(', ')})` : '';
+                setPlaybackErrorDetail(
+                  `Este navegador não conseguiu reproduzir o formato ${movie.extension}${codecNote}${
+                    errCode ? ` [cód. ${errCode}]` : ''
+                  }. Navegadores como o Opera GX costumam bloquear codecs proprietários de .mkv/H.264/HEVC — tente abrir este site no Google Chrome ou Microsoft Edge, ou copie o caminho acima.`
+                );
+                setPlaybackError(true);
+              }}
               className="w-full h-full max-h-[75vh] outline-none"
             >
               {subtitles.map((sub, idx) => (
@@ -464,12 +492,13 @@ export function VideoPlayerModal({
               <AlertCircle className="h-10 w-10 text-amber-400 mx-auto" />
               <h4 className="font-display text-base font-semibold text-white">
                 {playbackError
-                  ? 'Formato de áudio/vídeo não suportado pelo navegador'
+                  ? 'Formato de áudio/vídeo não suportado por este navegador'
                   : 'Arquivo local indisponível nesta sessão'}
               </h4>
               <p className="text-sm text-slate-400 leading-relaxed">
                 {playbackError
-                  ? `O navegador não conseguiu decodificar o áudio/vídeo deste ${movie.extension} (comum em faixas DTS/AC3 ou HEVC). Você pode copiar o caminho no topo para abrir em outro player do PC.`
+                  ? playbackErrorDetail ||
+                    `O navegador não conseguiu decodificar o áudio/vídeo deste ${movie.extension} (comum em faixas DTS/AC3, HEVC ou no Opera). Tente abrir no Google Chrome / Microsoft Edge ou copie o caminho no topo.`
                   : 'Para reproduzir aqui dentro do app, selecione a pasta do seu HD abaixo (o navegador zera a permissão de pastas ao recarregar a página dentro desta janela). Se abrir o app em uma aba própria fora da janela embutida, a conexão direta com o HD fica salva.'}
               </p>
 

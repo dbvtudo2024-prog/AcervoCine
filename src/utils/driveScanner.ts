@@ -91,7 +91,11 @@ export async function scanDirectoryHandle(
           continue;
         }
         onFoundCount?.(results.length, relPath);
-        await walk(entry as FileSystemDirectoryHandle, relPath);
+        try {
+          await walk(entry as FileSystemDirectoryHandle, relPath);
+        } catch {
+          // Skip inaccessible subfolder without aborting the entire drive scan
+        }
       } else if (entry.kind === 'file') {
         const fileHandle = entry as FileSystemFileHandle;
         if (isSubtitleFileName(entry.name)) {
@@ -105,19 +109,23 @@ export async function scanDirectoryHandle(
         if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) {
           continue;
         }
-        const file = await fileHandle.getFile();
-        results.push({
-          id: makeDeterministicId(driveId, relPath),
-          driveId,
-          driveName,
-          relativePath: relPath,
-          fileName: entry.name,
-          fileSizeBytes: file.size,
-          lastModified: file.lastModified,
-          file,
-          fileHandle,
-        });
-        onFoundCount?.(results.length, prefix || driveName);
+        try {
+          const file = await fileHandle.getFile();
+          results.push({
+            id: makeDeterministicId(driveId, relPath),
+            driveId,
+            driveName,
+            relativePath: relPath,
+            fileName: entry.name,
+            fileSizeBytes: file.size,
+            lastModified: file.lastModified,
+            file,
+            fileHandle,
+          });
+          onFoundCount?.(results.length, prefix || driveName);
+        } catch {
+          // Skip locked/unreadable file
+        }
       }
     }
   }
@@ -135,13 +143,17 @@ export function scanFileList(fileList: FileList | File[]): {
   const firstRel = (arr[0] as File & { webkitRelativePath?: string })?.webkitRelativePath || '';
   const rootFolder = firstRel.includes('/') ? firstRel.split('/')[0] : 'Pasta Selecionada';
   const driveId = makeDriveId(rootFolder);
+  const rootPrefix = firstRel.includes('/') ? `${rootFolder}/` : '';
 
   const files: ScannedVideoFile[] = [];
   const subtitles: ScannedSubtitleFile[] = [];
 
   for (const file of arr) {
-    const relPath =
+    const rawRel =
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const relPath =
+      rootPrefix && rawRel.startsWith(rootPrefix) ? rawRel.slice(rootPrefix.length) : rawRel;
+
     if (isSubtitleFileName(file.name)) {
       subtitles.push({
         relativePath: relPath,
@@ -201,19 +213,19 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
     return scanFileList(dataTransfer.files);
   }
 
-  const rootName =
-    entries.length === 1 && entries[0].isDirectory ? entries[0].name : 'Arquivos Arrastados';
+  const singleRootDir = entries.length === 1 && entries[0].isDirectory;
+  const rootName = singleRootDir ? entries[0].name : 'Arquivos Arrastados';
   const driveId = makeDriveId(rootName);
   const files: ScannedVideoFile[] = [];
   const subtitles: ScannedSubtitleFile[] = [];
 
-  async function walkEntry(entry: FileSystemEntry, prefix: string): Promise<void> {
-    const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+  async function walkEntry(entry: FileSystemEntry, prefix: string, isRootDir = false): Promise<void> {
+    const relPath = isRootDir ? '' : prefix ? `${prefix}/${entry.name}` : entry.name;
     if (entry.isDirectory) {
       const dirEntry = entry as FileSystemDirectoryEntry;
       const children = await readAllEntries(dirEntry.createReader());
       for (const child of children) {
-        await walkEntry(child, relPath);
+        await walkEntry(child, relPath, false);
       }
     } else if (entry.isFile) {
       const fileEntry = entry as FileSystemFileEntry;
@@ -246,7 +258,7 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
   }
 
   for (const entry of entries) {
-    await walkEntry(entry, '');
+    await walkEntry(entry, '', singleRootDir);
   }
 
   return { driveId, driveName: rootName, files: attachCompanionSubtitles(files, subtitles) };
