@@ -1,4 +1,4 @@
-import { catalogMedia } from '../server/catalogService';
+import { catalogMedia } from './_lib/catalogService.js';
 
 interface VercelReq {
   method?: string;
@@ -24,7 +24,9 @@ export default async function handler(req: VercelReq, res: VercelRes) {
 
   try {
     let rawBody = req.body;
-    if (typeof rawBody === 'string') {
+    if (Buffer.isBuffer(rawBody)) {
+      rawBody = JSON.parse(rawBody.toString('utf8'));
+    } else if (typeof rawBody === 'string') {
       rawBody = JSON.parse(rawBody);
     }
 

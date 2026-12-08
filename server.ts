@@ -8,7 +8,7 @@ import {
   catalogMedia,
   isAllowedPosterUrl,
   searchCatalogCandidates,
-} from './server/catalogService';
+} from './api/_lib/catalogService.js';
 
 dotenv.config();
 

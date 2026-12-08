@@ -1,5 +1,3 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-
 export interface CatalogCandidate {
   id: string;
   title: string;
@@ -54,13 +52,13 @@ interface TvMazeSearchResult {
   };
 }
 
-let cachedAi: GoogleGenAI | null | undefined;
-
-function getAiClient(): GoogleGenAI | null {
-  if (cachedAi !== undefined) return cachedAi;
+async function generateGeminiText(prompt: string, useSearch = false): Promise<string | null> {
   const key = process.env.GEMINI_API_KEY;
-  if (key && key !== 'MY_GEMINI_API_KEY') {
-    cachedAi = new GoogleGenAI({
+  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+
+  try {
+    const { GoogleGenAI, ThinkingLevel } = await import('@google/genai');
+    const ai = new GoogleGenAI({
       apiKey: key,
       httpOptions: {
         headers: {
@@ -68,10 +66,18 @@ function getAiClient(): GoogleGenAI | null {
         },
       },
     });
-  } else {
-    cachedAi = null;
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+    return response.text?.trim() || null;
+  } catch {
+    return null;
   }
-  return cachedAi;
 }
 
 const STOP_WORDS = new Set([
@@ -242,22 +248,10 @@ export async function translateToPortuguese(text: string): Promise<string> {
   const clean = text.trim();
   if (!clean) return '';
 
-  const ai = getAiClient();
-  if (ai) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Traduza a seguinte sinopse de filme/série para português do Brasil de forma natural e fluente (retorne apenas o texto traduzido):\n\n${clean}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
-      const out = response.text?.trim();
-      if (out) return out;
-    } catch {
-      // Fall back to GTX below
-    }
-  }
+  const aiTranslated = await generateGeminiText(
+    `Traduza a seguinte sinopse de filme/série para português do Brasil de forma natural e fluente (retorne apenas o texto traduzido):\n\n${clean}`
+  );
+  if (aiTranslated) return aiTranslated;
 
   try {
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt-BR&dt=t&q=${encodeURIComponent(
@@ -633,7 +627,7 @@ async function fetchWikidataByImdbId(imdbId: string): Promise<WikidataEnrichment
         franchiseNode?: { value?: string };
       }>;
     };
-  }>(url, 9000);
+  }>(url, 7000);
 
   const rows = data?.results?.bindings ?? [];
   if (rows.length === 0) return null;
@@ -1061,15 +1055,11 @@ async function enrichWithGemini(
   mediaType: 'movie' | 'series',
   partialCandidate: CatalogCandidate | null
 ): Promise<GeminiEnrichment | null> {
-  const ai = getAiClient();
-  if (!ai) return null;
-
   const kindLabel = mediaType === 'series' ? 'série de TV' : 'filme';
   const creatorLabel =
     mediaType === 'series' ? 'Criador(a) ou emissora' : 'Nome do diretor ou diretora';
 
-  try {
-    const prompt = `Identifique esta ${kindLabel} a partir do arquivo local e complete a ficha catalográfica em português brasileiro (PT-BR).
+  const prompt = `Identifique esta ${kindLabel} a partir do arquivo local e complete a ficha catalográfica em português brasileiro (PT-BR).
 Nome do arquivo: "${rawFilename}"
 Título extraído: "${parsedTitle}"${parsedYear ? ` (${parsedYear})` : ''}
 ${partialCandidate ? `Dados parciais já encontrados: Título "${partialCandidate.title}", Ano ${partialCandidate.year ?? 'desconhecido'}, Direção/Criador "${partialCandidate.director}", Elenco "${partialCandidate.cast.join(', ')}".` : ''}
@@ -1086,16 +1076,9 @@ Retorne APENAS um objeto JSON válido (sem markdown extra) com os campos:
   "runtimeMinutes": 50
 }`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
-
-    const text = response.text?.trim() ?? '';
+  const text = await generateGeminiText(prompt, true);
+  if (!text) return null;
+  try {
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) return null;
     return JSON.parse(jsonMatch[0]) as GeminiEnrichment;
@@ -1493,8 +1476,11 @@ export async function catalogMedia(
     }
   }
 
-  const ai = getAiClient();
-  if (ai && (!merged || synopsisLanguage !== 'pt' || !merged.director || !hasVerifiedPtTitle)) {
+  if (
+    process.env.GEMINI_API_KEY &&
+    process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' &&
+    (!merged || synopsisLanguage !== 'pt' || !merged.director || !hasVerifiedPtTitle)
+  ) {
     const enriched = await enrichWithGemini(rawFilename, searchQuery, year, mediaType, merged);
     if (enriched) {
       if (!merged) {

@@ -1,4 +1,28 @@
-import { isAllowedPosterUrl } from '../server/catalogService';
+const ALLOWED_POSTER_HOSTS = [
+  'mzstatic.com',
+  'media-amazon.com',
+  'images-amazon.com',
+  'wikimedia.org',
+  'tmdb.org',
+  'themoviedb.org',
+  'tvmaze.com',
+  'images.justwatch.com',
+  'justwatch.com',
+  'files.adventistas.org',
+  'feliz7play.com',
+];
+
+function isAllowedPosterUrl(urlString: string): boolean {
+  try {
+    const parsed = new URL(urlString);
+    if (parsed.protocol !== 'https:') return false;
+    return ALLOWED_POSTER_HOSTS.some(
+      (host) => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`)
+    );
+  } catch {
+    return false;
+  }
+}
 
 interface VercelReq {
   method?: string;

@@ -605,10 +605,7 @@ export default function App() {
           if (migrated) {
             changedEntries.push(entry);
           }
-          if (
-            (migrated && entry.mediaType === 'series' && entry.catalogStatus === 'pending') ||
-            needsPtRefresh
-          ) {
+          if (entry.catalogStatus === 'pending' || needsPtRefresh) {
             pendingStartupCatalog.push(entry);
           }
         }
