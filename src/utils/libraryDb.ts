@@ -1,4 +1,5 @@
 import type { DriveSource, MovieEntry } from '../types/movie';
+import { isSubtitleFileName } from './subtitleUtils';
 
 const DB_NAME = 'acervo_cine_db';
 const DB_VERSION = 1;
@@ -8,9 +9,15 @@ const STORE_HANDLES = 'handles';
 
 // Ephemeral in-memory map for <input webkitdirectory> / Drag&Drop File objects during the active session
 const sessionFileMap = new Map<string, File>();
+const sessionSubtitleMap = new Map<string, File[]>();
 
 export function setSessionFile(movieId: string, file: File): void {
   sessionFileMap.set(movieId, file);
+}
+
+export function setSessionSubtitles(movieId: string, files: File[]): void {
+  if (files.length === 0) return;
+  sessionSubtitleMap.set(movieId, files);
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -135,6 +142,91 @@ export async function getFileHandle(movieId: string): Promise<FileSystemFileHand
   );
 }
 
+export async function saveSubtitleHandles(
+  movieId: string,
+  handles: FileSystemFileHandle[]
+): Promise<void> {
+  if (handles.length === 0) return;
+  await txPromise(STORE_HANDLES, 'readwrite', (store) => store.put(handles, `subs:${movieId}`));
+}
+
+export async function getPlayableSubtitles(
+  movieId: string,
+  driveId?: string,
+  relativePath?: string
+): Promise<File[]> {
+  const sessionSubs = sessionSubtitleMap.get(movieId);
+  if (sessionSubs && sessionSubs.length > 0) return sessionSubs;
+
+  try {
+    const handles = await txPromise<FileSystemFileHandle[] | undefined>(
+      STORE_HANDLES,
+      'readonly',
+      (store) => store.get(`subs:${movieId}`)
+    );
+    if (handles && handles.length > 0) {
+      const files: File[] = [];
+      for (const h of handles) {
+        try {
+          files.push(await h.getFile());
+        } catch {
+          // Ignore stale handle
+        }
+      }
+      if (files.length > 0) {
+        sessionSubtitleMap.set(movieId, files);
+        return files;
+      }
+    }
+  } catch {
+    // Fall through to parent directory scan
+  }
+
+  if (driveId && relativePath) {
+    try {
+      const dirHandle = await getDirectoryHandle(driveId);
+      if (!dirHandle) return [];
+      const anyDir = dirHandle as unknown as {
+        queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+      };
+      if (anyDir.queryPermission) {
+        const perm = await anyDir.queryPermission({ mode: 'read' });
+        if (perm !== 'granted') return [];
+      }
+
+      const parts = relativePath.split('/').filter(Boolean);
+      const videoName = (parts[parts.length - 1] || '').toLowerCase();
+      const videoStem = videoName.replace(/\.[^.]+$/, '');
+      let parentDir = dirHandle;
+      for (let i = 0; i < parts.length - 1; i++) {
+        parentDir = await parentDir.getDirectoryHandle(parts[i]);
+      }
+
+      const iterDir = parentDir as unknown as {
+        values: () => AsyncIterable<FileSystemHandle>;
+      };
+      const found: File[] = [];
+      for await (const entry of iterDir.values()) {
+        if (entry.kind !== 'file' || !isSubtitleFileName(entry.name)) continue;
+        const lower = entry.name.toLowerCase();
+        const subStem = lower.replace(/\.[^.]+$/, '');
+        if (subStem === videoStem || subStem.startsWith(`${videoStem}.`) || subStem.startsWith(`${videoStem} `)) {
+          const f = await (entry as FileSystemFileHandle).getFile();
+          found.push(f);
+        }
+      }
+      if (found.length > 0) {
+        sessionSubtitleMap.set(movieId, found);
+      }
+      return found;
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
 export async function getPlayableFile(
   movieId: string,
   driveId?: string,
@@ -208,6 +300,7 @@ export async function getPlayableFile(
 
 export async function clearAllData(): Promise<void> {
   sessionFileMap.clear();
+  sessionSubtitleMap.clear();
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_MOVIES, STORE_DRIVES, STORE_HANDLES], 'readwrite');

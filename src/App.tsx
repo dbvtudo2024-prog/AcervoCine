@@ -56,12 +56,15 @@ import {
   getAllMovies,
   getDirectoryHandle,
   getPlayableFile,
+  getPlayableSubtitles,
   saveDirectoryHandle,
   saveDrive,
   saveFileHandle,
   saveMovie,
   saveMoviesBatch,
+  saveSubtitleHandles,
   setSessionFile,
+  setSessionSubtitles,
 } from './utils/libraryDb';
 
 type NavFilter = 'movies' | 'dc' | 'marvel' | 'series' | 'unwatched' | 'favorites' | 'pending';
@@ -71,6 +74,15 @@ type ViewMode = 'grid' | 'table';
 interface NoticeState {
   type: 'info' | 'error';
   message: string;
+}
+
+function isMissingCoverOrPending(item: {
+  catalogStatus: MovieEntry['catalogStatus'];
+  posterUrl: string | null;
+}): boolean {
+  if (item.catalogStatus === 'manual') return false;
+  if (item.catalogStatus === 'pending') return true;
+  return !item.posterUrl;
 }
 
 function needsCatalogEnrichment(item: {
@@ -122,7 +134,11 @@ function migrateEntry(raw: MovieEntry): {
   const parsed = parseMovieFilename(raw.fileName, raw.relativePath);
   const baseMediaType = raw.mediaType ?? 'movie';
   const wasPreMcuDcu = raw.franchiseVersion !== 5;
-  const wasPrePtBr = raw.ptBrVerified !== true || raw.ptBrTitleVersion !== 3;
+  const wasPrePtBr = raw.ptBrVerified !== true || (raw.ptBrTitleVersion ?? 0) < 3;
+  const needsUnmatchedRetry =
+    (raw.ptBrTitleVersion ?? 0) < 5 &&
+    raw.catalogStatus === 'unmatched' &&
+    !raw.posterUrl;
   const effectiveYear = raw.year ?? parsed.parsedYear;
 
   const detectedFranchise = detectFranchise({
@@ -162,14 +178,15 @@ function migrateEntry(raw: MovieEntry): {
     );
 
   const needsPtRefresh =
-    raw.catalogStatus === 'cataloged' &&
-    raw.catalogSource !== 'manual' &&
-    ((wasPrePtBr &&
-      (raw.catalogSource !== 'JustWatch PT-BR' ||
-        englishOverwrotePortuguese ||
-        bogusWikiOverwrite ||
-        isWikiSource)) ||
-      (wasPreMcuDcu && !resolvedFranchise && looksLikeComicBookFilm));
+    needsUnmatchedRetry ||
+    (raw.catalogStatus === 'cataloged' &&
+      raw.catalogSource !== 'manual' &&
+      ((wasPrePtBr &&
+        (raw.catalogSource !== 'JustWatch PT-BR' ||
+          englishOverwrotePortuguese ||
+          bogusWikiOverwrite ||
+          isWikiSource)) ||
+        (wasPreMcuDcu && !resolvedFranchise && looksLikeComicBookFilm)));
 
   if (raw.catalogStatus === 'manual') {
     return {
@@ -181,7 +198,7 @@ function migrateEntry(raw: MovieEntry): {
         franchise: resolvedFranchise,
         franchiseVersion: 5,
         ptBrVerified: true,
-        ptBrTitleVersion: 3,
+        ptBrTitleVersion: 5,
         seriesKey:
           baseMediaType === 'series'
             ? raw.seriesKey || makeSeriesKey(raw.title || raw.parsedTitle)
@@ -219,7 +236,7 @@ function migrateEntry(raw: MovieEntry): {
         }),
         franchiseVersion: 5,
         ptBrVerified: true,
-        ptBrTitleVersion: 3,
+        ptBrTitleVersion: 5,
         seriesKey: makeSeriesKey(cleanSeriesTitle),
         seasonNumber: parsed.seasonNumber ?? raw.seasonNumber ?? 1,
         episodeNumber: parsed.episodeNumber ?? raw.episodeNumber ?? 1,
@@ -254,7 +271,7 @@ function migrateEntry(raw: MovieEntry): {
         franchise: resolvedFranchise,
         franchiseVersion: 5,
         ptBrVerified: true,
-        ptBrTitleVersion: 3,
+        ptBrTitleVersion: 5,
         seriesKey: null,
         seasonNumber: null,
         episodeNumber: null,
@@ -272,6 +289,7 @@ function migrateEntry(raw: MovieEntry): {
       raw.mediaType === undefined ||
       wasPreMcuDcu ||
       wasPrePtBr ||
+      needsUnmatchedRetry ||
       englishOverwrotePortuguese ||
       bogusWikiOverwrite,
     needsPtRefresh,
@@ -286,7 +304,7 @@ function migrateEntry(raw: MovieEntry): {
       franchise: resolvedFranchise,
       franchiseVersion: 5,
       ptBrVerified: true,
-      ptBrTitleVersion: 3,
+      ptBrTitleVersion: 5,
       seriesKey:
         baseMediaType === 'series'
           ? raw.seriesKey || makeSeriesKey(raw.title || raw.parsedTitle)
@@ -381,6 +399,7 @@ export default function App() {
 
   const [playerMovie, setPlayerMovie] = useState<MovieEntry | null>(null);
   const [playerFile, setPlayerFile] = useState<File | null>(null);
+  const [playerSubtitles, setPlayerSubtitles] = useState<File[]>([]);
 
   const [scanningLabel, setScanningLabel] = useState<string | null>(null);
   const [catalogProgress, setCatalogProgress] = useState<{
@@ -396,12 +415,20 @@ export default function App() {
     itemsRef.current = items;
   }, [items]);
 
+  const drivesRef = useRef<DriveSource[]>([]);
+  useEffect(() => {
+    drivesRef.current = drives;
+  }, [drives]);
+
   const playerMovieRef = useRef<MovieEntry | null>(null);
   useEffect(() => {
     playerMovieRef.current = playerMovie;
   }, [playerMovie]);
 
   const cancelCatalogRef = useRef(false);
+  const syncingRef = useRef(false);
+  const lastAutoSyncRef = useRef(0);
+  const syncHandlesFnRef = useRef<((targetDrives?: DriveSource[]) => Promise<void>) | null>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
 
@@ -465,6 +492,7 @@ export default function App() {
         );
 
         let match: CatalogCandidate | null = null;
+        let requestSucceeded = false;
         try {
           const res = await fetch('/api/catalog', {
             method: 'POST',
@@ -480,6 +508,7 @@ export default function App() {
           if (res.ok) {
             const data = (await res.json()) as { bestMatch?: CatalogCandidate | null };
             match = data.bestMatch ?? null;
+            requestSucceeded = true;
           }
         } catch {
           match = null;
@@ -530,7 +559,7 @@ export default function App() {
                 franchise: nextFranchise,
                 franchiseVersion: 5,
                 ptBrVerified: true,
-                ptBrTitleVersion: 3,
+                ptBrTitleVersion: 5,
                 catalogStatus: match.posterUrl || match.synopsis ? 'cataloged' : 'unmatched',
                 catalogSource: match.source,
               }
@@ -539,8 +568,8 @@ export default function App() {
                 franchise: nextFranchise,
                 franchiseVersion: 5,
                 ptBrVerified: true,
-                ptBrTitleVersion: 3,
-                catalogStatus: 'unmatched',
+                ptBrTitleVersion: requestSucceeded ? 5 : 4,
+                catalogStatus: requestSucceeded ? 'unmatched' : 'pending',
               };
           updatedMap.set(m.id, next);
         }
@@ -585,6 +614,7 @@ export default function App() {
         }
 
         itemsRef.current = migratedList;
+        drivesRef.current = loadedDrives;
         setItems(migratedList);
         setDrives(loadedDrives);
         setLoadingDb(false);
@@ -594,6 +624,9 @@ export default function App() {
         }
         if (active && pendingStartupCatalog.length > 0) {
           await runCatalogQueue(pendingStartupCatalog);
+        }
+        if (active && loadedDrives.some((d) => d.kind === 'directory-handle')) {
+          void syncHandlesFnRef.current?.(loadedDrives);
         }
       })
       .catch(() => {
@@ -628,11 +661,13 @@ export default function App() {
         await saveDirectoryHandle(driveId, dirHandle);
       }
 
+      const wasEmptyLibrary = itemsRef.current.length === 0;
       const existingMap = new Map(itemsRef.current.map((m) => [m.id, m]));
       const now = Date.now();
       const mergedEntries: MovieEntry[] = [];
       const toCatalog: MovieEntry[] = [];
       let totalBytes = 0;
+      let newCount = 0;
 
       for (const sf of scannedFiles) {
         totalBytes += sf.fileSizeBytes;
@@ -641,6 +676,20 @@ export default function App() {
         }
         if (sf.fileHandle) {
           await saveFileHandle(sf.id, sf.fileHandle);
+        }
+        if (sf.subtitleFiles && sf.subtitleFiles.length > 0) {
+          const subFiles = sf.subtitleFiles
+            .map((s) => s.file)
+            .filter((f): f is File => Boolean(f));
+          const subHandles = sf.subtitleFiles
+            .map((s) => s.fileHandle)
+            .filter((h): h is FileSystemFileHandle => Boolean(h));
+          if (subFiles.length > 0) {
+            setSessionSubtitles(sf.id, subFiles);
+          }
+          if (subHandles.length > 0) {
+            await saveSubtitleHandles(sf.id, subHandles);
+          }
         }
 
         const existing = existingMap.get(sf.id);
@@ -693,6 +742,7 @@ export default function App() {
             toCatalog.push(refreshed);
           }
         } else {
+          newCount++;
           const seriesKey =
             parsed.mediaType === 'series' ? makeSeriesKey(parsed.parsedTitle) : null;
           const entry: MovieEntry = {
@@ -735,7 +785,7 @@ export default function App() {
             catalogStatus: 'pending',
             catalogSource: '',
             ptBrVerified: true,
-            ptBrTitleVersion: 3,
+            ptBrTitleVersion: 5,
             watched: false,
             favorite: false,
             userRating: 0,
@@ -762,16 +812,20 @@ export default function App() {
 
       setDrives((prev) => {
         const filtered = prev.filter((d) => d.id !== driveId);
-        return [driveRecord, ...filtered];
+        const next = [driveRecord, ...filtered];
+        drivesRef.current = next;
+        return next;
       });
 
       setItems((prev) => {
         const incomingIds = new Set(mergedEntries.map((m) => m.id));
         const untouched = prev.filter((m) => !incomingIds.has(m.id));
-        return [...mergedEntries, ...untouched];
+        const next = [...mergedEntries, ...untouched];
+        itemsRef.current = next;
+        return next;
       });
 
-      if (!playerMovieRef.current) {
+      if (wasEmptyLibrary && !playerMovieRef.current) {
         const hasMovies = mergedEntries.some((m) => m.mediaType === 'movie');
         const hasSeries = mergedEntries.some((m) => m.mediaType === 'series');
         setSelectedDriveId(null);
@@ -805,16 +859,95 @@ export default function App() {
           );
           if (restored) setPlayerFile(restored);
         }
+        const restoredSubs = await getPlayableSubtitles(
+          activePlayer.id,
+          activePlayer.driveId,
+          activePlayer.relativePath
+        );
+        if (restoredSubs.length > 0) setPlayerSubtitles(restoredSubs);
+      }
+
+      if (newCount > 0) {
+        showNotice(
+          'info',
+          `${newCount} ${newCount === 1 ? 'novo item adicionado' : 'novos itens adicionados'} de "${driveName}".`
+        );
       }
 
       if (toCatalog.length > 0) {
         await runCatalogQueue(toCatalog);
-      } else {
-        showNotice('info', `${mergedEntries.length} arquivos verificados em "${driveName}".`);
+      } else if (newCount === 0) {
+        showNotice(
+          'info',
+          `Nenhum item novo em "${driveName}" (${mergedEntries.length} arquivos verificados).`
+        );
       }
     },
     [runCatalogQueue, showNotice]
   );
+
+  // Silently check connected directory handles (without prompting) for newly added files
+  const syncConnectedHandlesSilently = useCallback(
+    async (targetDrives?: DriveSource[]) => {
+      if (syncingRef.current) return;
+      const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+      if (inIframe) return;
+
+      const list = (targetDrives ?? drivesRef.current).filter(
+        (d) => d.kind === 'directory-handle'
+      );
+      if (list.length === 0) return;
+
+      syncingRef.current = true;
+      try {
+        for (const drv of list) {
+          try {
+            const handle = await getDirectoryHandle(drv.id);
+            if (!handle) continue;
+            const permHandle = handle as unknown as {
+              queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+            };
+            if (permHandle.queryPermission) {
+              const perm = await permHandle.queryPermission({ mode: 'read' });
+              if (perm !== 'granted') continue;
+            }
+            const scannedFiles = await scanDirectoryHandle(handle, drv.id, drv.name);
+            const existingIds = new Set(itemsRef.current.map((m) => m.id));
+            const hasNewFiles = scannedFiles.some((sf) => !existingIds.has(sf.id));
+            if (hasNewFiles) {
+              await ingestScannedFiles(drv.id, drv.name, 'directory-handle', scannedFiles, handle);
+            }
+          } catch {
+            // Skip inaccessible handle silently
+          }
+        }
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [ingestScannedFiles]
+  );
+
+  useEffect(() => {
+    syncHandlesFnRef.current = syncConnectedHandlesSilently;
+  }, [syncConnectedHandlesSilently]);
+
+  // Auto-sync connected directory handles when returning to the app window
+  useEffect(() => {
+    const triggerAutoSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAutoSyncRef.current < 12_000) return;
+      lastAutoSyncRef.current = now;
+      void syncConnectedHandlesSilently();
+    };
+    window.addEventListener('focus', triggerAutoSync);
+    document.addEventListener('visibilitychange', triggerAutoSync);
+    return () => {
+      window.removeEventListener('focus', triggerAutoSync);
+      document.removeEventListener('visibilitychange', triggerAutoSync);
+    };
+  }, [syncConnectedHandlesSilently]);
 
   // Trigger native File System Access API folder/drive picker
   const handleScanDirectoryHandle = async () => {
@@ -854,13 +987,16 @@ export default function App() {
   };
 
   const handleRescanDrive = async (drive: DriveSource) => {
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    if (drive.kind !== 'directory-handle' || inIframe) {
+      await handleScanDirectoryHandle();
+      return;
+    }
+
     try {
       const handle = await getDirectoryHandle(drive.id);
       if (!handle) {
-        showNotice(
-          'info',
-          `Reconecte a pasta "${drive.name}" usando "Escanear HD" para reescanear.`
-        );
+        await handleScanDirectoryHandle();
         return;
       }
 
@@ -887,6 +1023,18 @@ export default function App() {
       setScanningLabel(null);
       showNotice('error', `Não foi possível acessar "${drive.name}" novamente.`);
     }
+  };
+
+  const handleSyncAllDrives = async () => {
+    const handleDrives = drivesRef.current.filter((d) => d.kind === 'directory-handle');
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    if (!inIframe && handleDrives.length > 0) {
+      for (const drv of handleDrives) {
+        await handleRescanDrive(drv);
+      }
+      return;
+    }
+    await handleScanDirectoryHandle();
   };
 
   const handleScanFolderInput = async (fileList: FileList) => {
@@ -964,7 +1112,7 @@ export default function App() {
       catalogStatus: 'cataloged',
       catalogSource: candidate.source,
       ptBrVerified: true,
-      ptBrTitleVersion: 3,
+      ptBrTitleVersion: 5,
     };
     await handleUpdateEntry(updated);
   };
@@ -1096,13 +1244,19 @@ export default function App() {
   };
 
   const handlePlayMedia = async (entry: MovieEntry) => {
-    const file = await getPlayableFile(entry.id, entry.driveId, entry.relativePath);
+    const [file, subs] = await Promise.all([
+      getPlayableFile(entry.id, entry.driveId, entry.relativePath),
+      getPlayableSubtitles(entry.id, entry.driveId, entry.relativePath),
+    ]);
+    setPlayerSubtitles(subs);
     setPlayerFile(file);
     setPlayerMovie(entry);
   };
 
   const handleRecatalogPending = async () => {
-    const pending = itemsRef.current.filter((m) => needsCatalogEnrichment(m));
+    const pending = itemsRef.current.filter(
+      (m) => isMissingCoverOrPending(m) || needsCatalogEnrichment(m)
+    );
     if (pending.length === 0) {
       showNotice('info', 'Todos os filmes e séries já possuem capa e sinopse em português.');
       return;
@@ -1212,7 +1366,7 @@ export default function App() {
         if (m.franchise === 'marvel') marvelCount++;
         if (!m.watched) unwatched++;
         if (m.favorite) favorites++;
-        if (needsCatalogEnrichment(m)) pending++;
+        if (isMissingCoverOrPending(m)) pending++;
       }
     }
 
@@ -1221,7 +1375,7 @@ export default function App() {
       if (sg.franchise === 'marvel') marvelCount++;
       if (sg.watchedCount < sg.episodes.length) unwatched++;
       if (sg.favorite) favorites++;
-      if (needsCatalogEnrichment(sg)) pending++;
+      if (isMissingCoverOrPending(sg)) pending++;
     }
 
     return {
@@ -1249,7 +1403,7 @@ export default function App() {
       if (navFilter === 'marvel' && m.franchise !== 'marvel') return false;
       if (navFilter === 'unwatched' && m.watched) return false;
       if (navFilter === 'favorites' && !m.favorite) return false;
-      if (navFilter === 'pending' && !needsCatalogEnrichment(m)) {
+      if (navFilter === 'pending' && !isMissingCoverOrPending(m)) {
         return false;
       }
 
@@ -1308,7 +1462,7 @@ export default function App() {
       if (navFilter === 'marvel' && sg.franchise !== 'marvel') return false;
       if (navFilter === 'unwatched' && sg.watchedCount >= sg.episodes.length) return false;
       if (navFilter === 'favorites' && !sg.favorite) return false;
-      if (navFilter === 'pending' && !needsCatalogEnrichment(sg)) {
+      if (navFilter === 'pending' && !isMissingCoverOrPending(sg)) {
         return false;
       }
       if (q) {
@@ -1578,24 +1732,24 @@ export default function App() {
                           <HardDrive className="h-3.5 w-3.5 text-amber-400 shrink-0" />
                           <span className="text-sm truncate">{drv.name}</span>
                         </button>
-                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                          {drv.kind === 'directory-handle' && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {drv.kind !== 'sample-list' && (
                             <button
                               type="button"
                               onClick={() => handleRescanDrive(drv)}
-                              title="Reescanear HD"
-                              className="p-1 rounded text-slate-400 hover:text-white"
+                              title="Atualizar / buscar novos arquivos nesta pasta"
+                              className="p-1 rounded text-slate-400 hover:text-amber-400 transition-colors"
                             >
-                              <RefreshCw className="h-3 w-3" />
+                              <RefreshCw className="h-3.5 w-3.5" />
                             </button>
                           )}
                           <button
                             type="button"
                             onClick={() => handleRemoveDrive(drv)}
                             title="Remover HD da biblioteca"
-                            className="p-1 rounded text-slate-400 hover:text-red-400"
+                            className="p-1 rounded text-slate-500 opacity-70 group-hover:opacity-100 hover:text-red-400 transition-all"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </div>
@@ -1769,14 +1923,28 @@ export default function App() {
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setScanModalOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0"
-          >
-            <FolderPlus className="h-4 w-4" />
-            Escanear HD
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {drives.some((d) => d.kind !== 'sample-list') && (
+              <button
+                type="button"
+                onClick={handleSyncAllDrives}
+                disabled={Boolean(scanningLabel)}
+                title="Verificar novos filmes ou séries adicionados às pastas"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#14171F] hover:bg-[#1D222E] border border-white/[0.08] text-slate-200 font-medium text-xs sm:text-sm transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-amber-400 ${scanningLabel ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Atualizar Pastas</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setScanModalOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs sm:text-sm transition-colors whitespace-nowrap"
+            >
+              <FolderPlus className="h-4 w-4" />
+              Escanear HD
+            </button>
+          </div>
         </header>
 
         {/* Mobile Search Bar */}
@@ -1868,8 +2036,8 @@ export default function App() {
             <span className="text-xs text-slate-400 tabular-nums">
               {counts.pending}{' '}
               {counts.pending === 1
-                ? 'título ainda sem capa ou ficha completa'
-                : 'títulos ainda sem capa ou ficha completa'}
+                ? 'título ainda sem capa'
+                : 'títulos ainda sem capa'}
             </span>
             <button
               type="button"
@@ -2547,9 +2715,11 @@ export default function App() {
       <VideoPlayerModal
         movie={playerMovie}
         videoFile={playerFile}
+        initialSubtitles={playerSubtitles}
         onClose={() => {
           setPlayerMovie(null);
           setPlayerFile(null);
+          setPlayerSubtitles([]);
         }}
         onSelectLocalFile={(movieId, file) => {
           setSessionFile(movieId, file);

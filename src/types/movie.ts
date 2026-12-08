@@ -91,6 +91,13 @@ export interface CatalogCandidate {
   franchise?: FranchiseType;
 }
 
+export interface ScannedSubtitleFile {
+  relativePath: string;
+  fileName: string;
+  file?: File;
+  fileHandle?: FileSystemFileHandle;
+}
+
 export interface ScannedVideoFile {
   id: string;
   driveId: string;
@@ -101,4 +108,5 @@ export interface ScannedVideoFile {
   lastModified: number;
   file?: File;
   fileHandle?: FileSystemFileHandle;
+  subtitleFiles?: ScannedSubtitleFile[];
 }

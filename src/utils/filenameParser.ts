@@ -29,6 +29,10 @@ export const VIDEO_EXTENSIONS = new Set([
   'flv',
   'vob',
   'ogv',
+  'divx',
+  'rmvb',
+  '3gp',
+  'asf',
 ]);
 
 const GENERIC_FILENAMES = new Set([

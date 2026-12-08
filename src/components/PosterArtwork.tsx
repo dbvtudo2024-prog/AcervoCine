@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Film } from 'lucide-react';
 import type { CatalogStatus } from '../types/movie';
 
@@ -20,6 +20,10 @@ export function PosterArtwork({
   className = '',
 }: PosterArtworkProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [posterUrl]);
 
   const showImage = Boolean(posterUrl) && !failed;
 

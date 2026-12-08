@@ -1,5 +1,52 @@
-import type { ScannedVideoFile } from '../types/movie';
+import type { ScannedSubtitleFile, ScannedVideoFile } from '../types/movie';
 import { isSampleOrExtraFile, isVideoFileName } from './filenameParser';
+import { isSubtitleFileName } from './subtitleUtils';
+
+function getParentFolder(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  return idx >= 0 ? relPath.slice(0, idx).toLowerCase() : '';
+}
+
+function getFileStem(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  return (dot > 0 ? fileName.slice(0, dot) : fileName).toLowerCase();
+}
+
+function attachCompanionSubtitles(
+  videos: ScannedVideoFile[],
+  subtitles: ScannedSubtitleFile[]
+): ScannedVideoFile[] {
+  if (subtitles.length === 0 || videos.length === 0) return videos;
+
+  const videosByFolder = new Map<string, ScannedVideoFile[]>();
+  for (const vid of videos) {
+    const folder = getParentFolder(vid.relativePath);
+    const list = videosByFolder.get(folder);
+    if (list) list.push(vid);
+    else videosByFolder.set(folder, [vid]);
+  }
+
+  for (const sub of subtitles) {
+    const subFolder = getParentFolder(sub.relativePath);
+    const candidates = videosByFolder.get(subFolder);
+    if (!candidates || candidates.length === 0) continue;
+
+    if (candidates.length === 1) {
+      candidates[0].subtitleFiles = [...(candidates[0].subtitleFiles ?? []), sub];
+      continue;
+    }
+
+    const subStem = getFileStem(sub.fileName);
+    for (const vid of candidates) {
+      const vidStem = getFileStem(vid.fileName);
+      if (subStem === vidStem || subStem.startsWith(`${vidStem}.`) || subStem.startsWith(`${vidStem} `)) {
+        vid.subtitleFiles = [...(vid.subtitleFiles ?? []), sub];
+      }
+    }
+  }
+
+  return videos;
+}
 
 function makeDeterministicId(driveId: string, relativePath: string): string {
   const input = `${driveId}::${relativePath.toLowerCase()}`;
@@ -26,6 +73,7 @@ export async function scanDirectoryHandle(
   onFoundCount?: (count: number, currentFolder: string) => void
 ): Promise<ScannedVideoFile[]> {
   const results: ScannedVideoFile[] = [];
+  const subtitles: ScannedSubtitleFile[] = [];
 
   async function walk(dirHandle: FileSystemDirectoryHandle, prefix: string): Promise<void> {
     const anyDir = dirHandle as unknown as {
@@ -35,7 +83,6 @@ export async function scanDirectoryHandle(
     for await (const entry of anyDir.values()) {
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.kind === 'directory') {
-        // Skip hidden or system folders
         if (
           entry.name.startsWith('.') ||
           entry.name === '$RECYCLE.BIN' ||
@@ -46,10 +93,18 @@ export async function scanDirectoryHandle(
         onFoundCount?.(results.length, relPath);
         await walk(entry as FileSystemDirectoryHandle, relPath);
       } else if (entry.kind === 'file') {
+        const fileHandle = entry as FileSystemFileHandle;
+        if (isSubtitleFileName(entry.name)) {
+          subtitles.push({
+            relativePath: relPath,
+            fileName: entry.name,
+            fileHandle,
+          });
+          continue;
+        }
         if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) {
           continue;
         }
-        const fileHandle = entry as FileSystemFileHandle;
         const file = await fileHandle.getFile();
         results.push({
           id: makeDeterministicId(driveId, relPath),
@@ -68,7 +123,7 @@ export async function scanDirectoryHandle(
   }
 
   await walk(rootHandle, '');
-  return results;
+  return attachCompanionSubtitles(results, subtitles);
 }
 
 export function scanFileList(fileList: FileList | File[]): {
@@ -82,9 +137,19 @@ export function scanFileList(fileList: FileList | File[]): {
   const driveId = makeDriveId(rootFolder);
 
   const files: ScannedVideoFile[] = [];
+  const subtitles: ScannedSubtitleFile[] = [];
+
   for (const file of arr) {
     const relPath =
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    if (isSubtitleFileName(file.name)) {
+      subtitles.push({
+        relativePath: relPath,
+        fileName: file.name,
+        file,
+      });
+      continue;
+    }
     if (!isVideoFileName(file.name) || isSampleOrExtraFile(relPath)) {
       continue;
     }
@@ -100,7 +165,7 @@ export function scanFileList(fileList: FileList | File[]): {
     });
   }
 
-  return { driveId, driveName: rootFolder, files };
+  return { driveId, driveName: rootFolder, files: attachCompanionSubtitles(files, subtitles) };
 }
 
 function readAllEntries(
@@ -140,6 +205,7 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
     entries.length === 1 && entries[0].isDirectory ? entries[0].name : 'Arquivos Arrastados';
   const driveId = makeDriveId(rootName);
   const files: ScannedVideoFile[] = [];
+  const subtitles: ScannedSubtitleFile[] = [];
 
   async function walkEntry(entry: FileSystemEntry, prefix: string): Promise<void> {
     const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -150,8 +216,19 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
         await walkEntry(child, relPath);
       }
     } else if (entry.isFile) {
-      if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) return;
       const fileEntry = entry as FileSystemFileEntry;
+      if (isSubtitleFileName(entry.name)) {
+        const file = await new Promise<File>((resolve, reject) =>
+          fileEntry.file(resolve, reject)
+        );
+        subtitles.push({
+          relativePath: relPath,
+          fileName: entry.name,
+          file,
+        });
+        return;
+      }
+      if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) return;
       const file = await new Promise<File>((resolve, reject) =>
         fileEntry.file(resolve, reject)
       );
@@ -172,7 +249,7 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
     await walkEntry(entry, '');
   }
 
-  return { driveId, driveName: rootName, files };
+  return { driveId, driveName: rootName, files: attachCompanionSubtitles(files, subtitles) };
 }
 
 export function createSampleDriveScan(): {
