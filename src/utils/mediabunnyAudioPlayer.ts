@@ -39,6 +39,33 @@ type WrappedAudioBuffer = import('mediabunny').WrappedAudioBuffer;
 
 let decodersRegistered = false;
 let initPromise: Promise<MediabunnyModule> | null = null;
+let sharedAudioCtx: AudioContext | null = null;
+
+function getOrCreateSharedAudioContext(): AudioContext {
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
+/**
+ * Call synchronously inside user click/pointer handlers (e.g. "Assistir") so the
+ * browser grants Web Audio playback permission before async demuxing completes.
+ */
+export function primeAudioContext(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const ctx = getOrCreateSharedAudioContext();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+  } catch {
+    // Ignore if AudioContext cannot be constructed yet
+  }
+}
 
 async function ensureMediabunnyReady(): Promise<MediabunnyModule> {
   if (!initPromise) {
@@ -229,6 +256,7 @@ export class MediabunnyAudioSyncPlayer {
   private disposed = false;
   private originalVideoMuted = false;
   private isSeeking = false;
+  private unlockListenersAttached = false;
 
   private readonly boundOnPlaying = () => this.handlePlaying();
   private readonly boundOnPlay = () => this.handlePlay();
@@ -239,6 +267,10 @@ export class MediabunnyAudioSyncPlayer {
   private readonly boundOnRateChange = () => this.handleRateChange();
   private readonly boundOnEnded = () => this.handleEnded();
   private readonly boundOnVolumeChange = () => this.handleVideoVolumeChange();
+  private readonly boundOnCtxStateChange = () => this.handleCtxStateChange();
+  private readonly boundUnlockOnGesture = () => {
+    void this.unlockAudio();
+  };
 
   constructor(
     file: File,
@@ -290,43 +322,59 @@ export class MediabunnyAudioSyncPlayer {
       return;
     }
 
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.audioCtx = new AudioCtx();
+    this.audioCtx = getOrCreateSharedAudioContext();
+    this.audioCtx.addEventListener('statechange', this.boundOnCtxStateChange);
+
     this.gainNode = this.audioCtx.createGain();
+    // Force proper 5.1/7.1 -> Stereo speaker downmix so Center dialogue never disappears
+    this.gainNode.channelCount = 2;
+    this.gainNode.channelCountMode = 'explicit';
+    this.gainNode.channelInterpretation = 'speakers';
     this.gainNode.gain.value = this.muted ? 0 : this.volume;
     this.gainNode.connect(this.audioCtx.destination);
 
     this.audioSink = new mb.AudioBufferSink(selectedTrack);
     this.bindVideoEvents();
 
+    // Non-blocking resume attempt — NEVER await unconditionally (Chromium hangs without gesture)
     if (this.audioCtx.state === 'suspended') {
-      try {
-        await this.audioCtx.resume();
-      } catch {
-        // Requires user click to unlock audio
-      }
+      this.attachGestureUnlockers();
+      void Promise.race([this.audioCtx.resume().catch(() => {}), sleep(60)]).then(() => {
+        if (!this.disposed) {
+          this.syncInitialPlaybackState();
+        }
+      });
+      return;
     }
 
-    if (this.disposed) return;
+    this.syncInitialPlaybackState();
+  }
 
+  private syncInitialPlaybackState(): void {
+    if (this.disposed || !this.audioCtx) return;
+
+    if (this.audioCtx.state === 'suspended') {
+      this.attachGestureUnlockers();
+      this.callbacks?.onStatusChange?.('suspended');
+      return;
+    }
+
+    this.detachGestureUnlockers();
     if (!this.videoEl.paused && !this.videoEl.ended) {
-      if (this.audioCtx.state === 'suspended') {
-        this.callbacks?.onStatusChange?.('suspended');
-      } else {
-        this.startPlaybackLoop(this.videoEl.currentTime);
-      }
+      this.startPlaybackLoop(this.videoEl.currentTime);
     } else {
-      this.callbacks?.onStatusChange?.(
-        this.audioCtx.state === 'suspended' ? 'suspended' : 'paused'
-      );
+      this.callbacks?.onStatusChange?.('paused');
     }
   }
 
   async switchTrack(newTrackIndex: number): Promise<void> {
     if (this.disposed || !this.input) return;
     if (newTrackIndex === this.trackIndex && this.audioSink) return;
+
+    // Trigger resume synchronously inside the click/change event BEFORE any await
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => {});
+    }
 
     this.stopScheduledAudio();
     this.callbacks?.onStatusChange?.('loading');
@@ -352,16 +400,16 @@ export class MediabunnyAudioSyncPlayer {
       this.trackIndex = newTrackIndex;
       this.audioSink = new mb.AudioBufferSink(nextTrack);
 
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        await this.audioCtx.resume().catch(() => {});
+      if (this.audioCtx?.state === 'suspended') {
+        this.attachGestureUnlockers();
+        this.callbacks?.onStatusChange?.('suspended');
+        return;
       }
 
       if (!this.videoEl.paused && !this.videoEl.ended && this.audioCtx?.state === 'running') {
         this.startPlaybackLoop(this.videoEl.currentTime);
       } else {
-        this.callbacks?.onStatusChange?.(
-          this.audioCtx?.state === 'suspended' ? 'suspended' : 'paused'
-        );
+        this.callbacks?.onStatusChange?.('paused');
       }
     } catch (err) {
       this.callbacks?.onStatusChange?.(
@@ -378,9 +426,16 @@ export class MediabunnyAudioSyncPlayer {
     } catch {
       return;
     }
+    if (this.disposed || !this.audioCtx) return;
+
     if (this.audioCtx.state === 'running') {
+      this.detachGestureUnlockers();
       if (!this.videoEl.paused && !this.videoEl.ended) {
-        this.startPlaybackLoop(this.videoEl.currentTime);
+        if (!this.activeIterator) {
+          this.startPlaybackLoop(this.videoEl.currentTime);
+        } else {
+          this.callbacks?.onStatusChange?.('playing');
+        }
       } else {
         this.callbacks?.onStatusChange?.('paused');
       }
@@ -400,6 +455,32 @@ export class MediabunnyAudioSyncPlayer {
     if (this.gainNode && this.audioCtx) {
       const target = this.muted ? 0 : this.volume;
       this.gainNode.gain.setTargetAtTime(target, this.audioCtx.currentTime, 0.015);
+    }
+  }
+
+  private attachGestureUnlockers(): void {
+    if (this.unlockListenersAttached || typeof window === 'undefined') return;
+    this.unlockListenersAttached = true;
+    window.addEventListener('pointerdown', this.boundUnlockOnGesture, true);
+    window.addEventListener('click', this.boundUnlockOnGesture, true);
+    window.addEventListener('keydown', this.boundUnlockOnGesture, true);
+  }
+
+  private detachGestureUnlockers(): void {
+    if (!this.unlockListenersAttached || typeof window === 'undefined') return;
+    this.unlockListenersAttached = false;
+    window.removeEventListener('pointerdown', this.boundUnlockOnGesture, true);
+    window.removeEventListener('click', this.boundUnlockOnGesture, true);
+    window.removeEventListener('keydown', this.boundUnlockOnGesture, true);
+  }
+
+  private handleCtxStateChange(): void {
+    if (this.disposed || !this.audioCtx) return;
+    if (this.audioCtx.state === 'running') {
+      this.detachGestureUnlockers();
+      if (!this.videoEl.paused && !this.videoEl.ended && !this.activeIterator) {
+        this.startPlaybackLoop(this.videoEl.currentTime);
+      }
     }
   }
 
@@ -430,24 +511,16 @@ export class MediabunnyAudioSyncPlayer {
   private handlePlay(): void {
     if (this.disposed || !this.audioCtx) return;
     if (this.audioCtx.state === 'suspended') {
-      void this.audioCtx.resume().then(() => {
-        if (!this.disposed && this.audioCtx?.state === 'running' && !this.videoEl.paused) {
-          this.startPlaybackLoop(this.videoEl.currentTime);
-        }
-      });
+      void this.audioCtx.resume().catch(() => {});
     }
   }
 
   private handlePlaying(): void {
     if (this.disposed || this.isSeeking) return;
     if (this.audioCtx?.state === 'suspended') {
-      void this.audioCtx.resume().then(() => {
-        if (!this.disposed && !this.videoEl.paused && this.audioCtx?.state === 'running') {
-          this.startPlaybackLoop(this.videoEl.currentTime);
-        } else if (!this.disposed && this.audioCtx?.state === 'suspended') {
-          this.callbacks?.onStatusChange?.('suspended');
-        }
-      });
+      this.attachGestureUnlockers();
+      this.callbacks?.onStatusChange?.('suspended');
+      void this.audioCtx.resume().catch(() => {});
       return;
     }
     this.startPlaybackLoop(this.videoEl.currentTime);
@@ -456,7 +529,9 @@ export class MediabunnyAudioSyncPlayer {
   private handlePause(): void {
     this.stopScheduledAudio();
     if (!this.disposed) {
-      this.callbacks?.onStatusChange?.('paused');
+      this.callbacks?.onStatusChange?.(
+        this.audioCtx?.state === 'suspended' ? 'suspended' : 'paused'
+      );
     }
   }
 
@@ -473,11 +548,9 @@ export class MediabunnyAudioSyncPlayer {
     this.isSeeking = false;
     if (!this.disposed && !this.videoEl.paused && !this.videoEl.ended) {
       if (this.audioCtx?.state === 'suspended') {
-        void this.audioCtx.resume().then(() => {
-          if (!this.disposed && !this.videoEl.paused && this.audioCtx?.state === 'running') {
-            this.startPlaybackLoop(this.videoEl.currentTime);
-          }
-        });
+        this.attachGestureUnlockers();
+        this.callbacks?.onStatusChange?.('suspended');
+        void this.audioCtx.resume().catch(() => {});
       } else {
         this.startPlaybackLoop(this.videoEl.currentTime);
       }
@@ -499,7 +572,6 @@ export class MediabunnyAudioSyncPlayer {
 
   private handleVideoVolumeChange(): void {
     if (this.disposed) return;
-    // Prevent native <video> track from ever leaking audio alongside Mediabunny Web Audio
     if (!this.videoEl.muted) {
       this.videoEl.muted = true;
     }
@@ -527,6 +599,7 @@ export class MediabunnyAudioSyncPlayer {
   private startPlaybackLoop(startTimeSeconds: number): void {
     if (this.disposed || !this.audioSink || !this.audioCtx || !this.gainNode) return;
     if (this.audioCtx.state !== 'running') {
+      this.attachGestureUnlockers();
       this.callbacks?.onStatusChange?.('suspended');
       return;
     }
@@ -596,7 +669,6 @@ export class MediabunnyAudioSyncPlayer {
             const drift = expectedWhen - nextCtxTime;
 
             if (Math.abs(drift) > 0.14) {
-              // Resync if drift exceeded 140ms (e.g. disk stall or dropped frames)
               if (expectedWhen < nowCtx - 0.02) {
                 if (timestamp + duration <= videoTime) {
                   continue;
@@ -658,7 +730,13 @@ export class MediabunnyAudioSyncPlayer {
     if (this.disposed) return;
     this.disposed = true;
     this.stopScheduledAudio();
+    this.detachGestureUnlockers();
     this.unbindVideoEvents();
+
+    if (this.audioCtx) {
+      this.audioCtx.removeEventListener('statechange', this.boundOnCtxStateChange);
+      this.audioCtx = null;
+    }
 
     try {
       this.videoEl.muted = this.originalVideoMuted;
@@ -672,11 +750,6 @@ export class MediabunnyAudioSyncPlayer {
       // Ignore
     }
     this.gainNode = null;
-
-    if (this.audioCtx) {
-      void this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
 
     if (this.input) {
       try {

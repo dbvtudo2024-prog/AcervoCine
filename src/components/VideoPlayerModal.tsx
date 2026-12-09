@@ -6,6 +6,12 @@ import {
   FileVideo,
   FolderOpen,
   Info,
+  Maximize,
+  Minimize,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
   Subtitles,
   Volume2,
   VolumeX,
@@ -16,6 +22,7 @@ import { formatEpisodeCode } from '../utils/filenameParser';
 import {
   inspectMediabunnyTracks,
   MediabunnyAudioSyncPlayer,
+  primeAudioContext,
   type MediabunnyAudioStatus,
   type MediabunnyAudioTrackMeta,
 } from '../utils/mediabunnyAudioPlayer';
@@ -74,6 +81,17 @@ function getSavedVolume(): number {
   return 0.9;
 }
 
+function formatVideoTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 export function VideoPlayerModal({
   movie,
   videoFile,
@@ -103,10 +121,17 @@ export function VideoPlayerModal({
   const [engineVolume, setEngineVolume] = useState<number>(() => getSavedVolume());
   const [engineMuted, setEngineMuted] = useState(false);
 
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+
   const [subtitles, setSubtitles] = useState<LoadedSubtitleTrack[]>([]);
   const [activeSubId, setActiveSubId] = useState<string>('off');
 
   const videoRef = useRef<VideoElementWithAudioTracks | null>(null);
+  const playerStageRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subtitleInputRef = useRef<HTMLInputElement>(null);
   const subtitleUrlsRef = useRef<string[]>([]);
@@ -115,9 +140,31 @@ export function VideoPlayerModal({
   const selectedMbTrackRef = useRef(0);
   const engineVolumeRef = useRef(engineVolume);
   const engineMutedRef = useRef(engineMuted);
+  const hideControlsTimerRef = useRef<number | null>(null);
 
   engineVolumeRef.current = engineVolume;
   engineMutedRef.current = engineMuted;
+
+  const scheduleHideControls = useCallback(() => {
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    setControlsVisible(true);
+    hideControlsTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current && !videoRef.current.paused) {
+        setControlsVisible(false);
+      }
+    }, 2800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+      }
+    };
+  }, []);
 
   const revokeAllSubtitles = useCallback(() => {
     for (const url of subtitleUrlsRef.current) {
@@ -139,6 +186,10 @@ export function VideoPlayerModal({
     setMbStatus('idle');
     setMbErrorDetail('');
     setShowAudioFlagTip(false);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setControlsVisible(true);
     autoSelectedPtRef.current = false;
 
     if (!videoFile) {
@@ -231,6 +282,14 @@ export function VideoPlayerModal({
       player.dispose();
     };
   }, [useMediabunnyEngine, videoFile, objectUrl, playbackError]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
 
   const appendSubtitleFiles = useCallback(async (files: File[], autoSelectFirst = false) => {
     if (files.length === 0) return;
@@ -348,17 +407,18 @@ export function VideoPlayerModal({
     const list = videoEl?.audioTracks;
     if (!list || list.length === 0) return;
 
-    const currentTime = videoEl.currentTime;
+    const current = videoEl.currentTime;
     for (let i = 0; i < list.length; i++) {
       list[i].enabled = i === index;
     }
     if (!videoEl.paused) {
-      videoEl.currentTime = currentTime;
+      videoEl.currentTime = current;
     }
     syncAudioTracks();
   };
 
   const handleSelectMbAudioTrack = (index: number) => {
+    primeAudioContext();
     selectedMbTrackRef.current = index;
     setSelectedMbTrackIndex(index);
 
@@ -380,6 +440,7 @@ export function VideoPlayerModal({
   };
 
   const handleVolumeSliderChange = (nextVol: number) => {
+    primeAudioContext();
     const clamped = Math.max(0, Math.min(1, nextVol));
     setEngineVolume(clamped);
     if (clamped > 0 && engineMuted) {
@@ -387,6 +448,7 @@ export function VideoPlayerModal({
       mbPlayerRef.current?.setMuted(false);
     }
     mbPlayerRef.current?.setVolume(clamped);
+    void mbPlayerRef.current?.unlockAudio();
     try {
       localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
     } catch {
@@ -394,11 +456,89 @@ export function VideoPlayerModal({
     }
   };
 
-  const handleToggleEngineMute = () => {
-    const nextMuted = !engineMuted;
-    setEngineMuted(nextMuted);
-    mbPlayerRef.current?.setMuted(nextMuted);
-  };
+  const handleToggleEngineMute = useCallback(() => {
+    primeAudioContext();
+    setEngineMuted((prev) => {
+      const next = !prev;
+      mbPlayerRef.current?.setMuted(next);
+      return next;
+    });
+    void mbPlayerRef.current?.unlockAudio();
+  }, []);
+
+  const handleTogglePlayPause = useCallback(() => {
+    primeAudioContext();
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play().catch(() => {});
+      void mbPlayerRef.current?.unlockAudio();
+    } else {
+      v.pause();
+    }
+    scheduleHideControls();
+  }, [scheduleHideControls]);
+
+  const handleSeekBy = useCallback(
+    (deltaSeconds: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const target = Math.max(0, Math.min(v.duration || 0, v.currentTime + deltaSeconds));
+      v.currentTime = target;
+      setCurrentTime(target);
+      scheduleHideControls();
+    },
+    [scheduleHideControls]
+  );
+
+  const handleToggleFullscreen = useCallback(() => {
+    const stage = playerStageRef.current;
+    if (!stage) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void stage.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!movie || !useMediabunnyEngine || playbackError) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'SELECT' || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+      if (e.code === 'Space' || e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        handleTogglePlayPause();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleSeekBy(-10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleSeekBy(10);
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        handleToggleEngineMute();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        handleToggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    movie,
+    useMediabunnyEngine,
+    playbackError,
+    handleTogglePlayPause,
+    handleSeekBy,
+    handleToggleEngineMute,
+    handleToggleFullscreen,
+  ]);
 
   if (!movie) return null;
 
@@ -437,6 +577,8 @@ export function VideoPlayerModal({
     }
   };
 
+  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4"
@@ -447,6 +589,10 @@ export function VideoPlayerModal({
       <div
         className="w-full max-w-5xl rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
+        onPointerDownCapture={() => {
+          primeAudioContext();
+          void mbPlayerRef.current?.unlockAudio();
+        }}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('Files')) {
             e.preventDefault();
@@ -553,47 +699,6 @@ export function VideoPlayerModal({
                 </button>
               ) : null}
 
-              {/* Built-in Decoder Volume & Mute Control when Web Audio engine is active */}
-              {useMediabunnyEngine && (
-                <div className="inline-flex items-center gap-2 text-xs text-slate-300">
-                  <button
-                    type="button"
-                    onClick={handleToggleEngineMute}
-                    className="p-1 rounded hover:bg-white/[0.08] text-slate-200 transition-colors"
-                    aria-label={engineMuted ? 'Ativar áudio' : 'Silenciar áudio'}
-                    title={engineMuted ? 'Ativar áudio' : 'Silenciar áudio'}
-                  >
-                    {engineMuted || engineVolume === 0 ? (
-                      <VolumeX className="h-3.5 w-3.5 text-rose-400" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                    )}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={engineMuted ? 0 : engineVolume}
-                    onChange={(e) => handleVolumeSliderChange(Number(e.target.value))}
-                    aria-label="Volume do áudio decodificado"
-                    className="w-20 accent-amber-400 cursor-pointer"
-                  />
-                  <span className="font-mono tabular-nums text-[11px] text-slate-400 w-8">
-                    {Math.round((engineMuted ? 0 : engineVolume) * 100)}%
-                  </span>
-                  {mbStatus === 'suspended' && (
-                    <button
-                      type="button"
-                      onClick={() => void mbPlayerRef.current?.unlockAudio()}
-                      className="px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors"
-                    >
-                      Ativar som
-                    </button>
-                  )}
-                </div>
-              )}
-
               {/* Subtitle Selector */}
               <div className="inline-flex items-center gap-2 text-xs text-slate-300">
                 <Subtitles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
@@ -614,6 +719,19 @@ export function VideoPlayerModal({
             </div>
 
             <div className="flex items-center gap-2">
+              {useMediabunnyEngine && mbStatus === 'suspended' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    primeAudioContext();
+                    void mbPlayerRef.current?.unlockAudio();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  Ativar som
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => subtitleInputRef.current?.click()}
@@ -641,8 +759,17 @@ export function VideoPlayerModal({
 
         {/* Inline decoder notice only if an unsupported codec error happens */}
         {objectUrl && !playbackError && mbStatus === 'error' && mbErrorDetail && (
-          <div className="px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 text-xs text-rose-200">
-            {mbErrorDetail}
+          <div className="px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+            <span>{mbErrorDetail}</span>
+            {useMediabunnyEngine && (
+              <button
+                type="button"
+                onClick={() => setUseMediabunnyEngine(false)}
+                className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white font-medium whitespace-nowrap shrink-0"
+              >
+                Voltar ao áudio padrão
+              </button>
+            )}
           </div>
         )}
 
@@ -667,54 +794,221 @@ export function VideoPlayerModal({
           </div>
         )}
 
-        <div className="bg-black aspect-video flex items-center justify-center">
+        <div
+          ref={playerStageRef}
+          onMouseMove={() => {
+            if (useMediabunnyEngine) scheduleHideControls();
+          }}
+          onMouseLeave={() => {
+            if (useMediabunnyEngine && isPlaying) setControlsVisible(false);
+          }}
+          className={`relative bg-black flex items-center justify-center select-none ${
+            isFullscreen ? 'w-screen h-screen' : 'aspect-video'
+          }`}
+        >
           {objectUrl && !playbackError ? (
-            <video
-              key={objectUrl}
-              ref={videoRef}
-              src={objectUrl}
-              controls
-              autoPlay
-              playsInline
-              preload="metadata"
-              onLoadedMetadata={syncAudioTracks}
-              onError={() => {
-                const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
-                const audioCodecs = embeddedTracks
-                  .filter((t) => t.kind === 'audio')
-                  .map((t) => t.codecId.replace(/^A_/, ''))
-                  .filter(Boolean);
-                const errCode = videoRef.current?.error?.code;
-                const hints: string[] = [];
-                if (videoCodec.includes('HEVC') || videoCodec.includes('H265')) {
-                  hints.push('vídeo em HEVC/x265');
-                } else if (videoCodec) {
-                  hints.push(`vídeo ${videoCodec.replace(/^V_/, '')}`);
-                }
-                if (audioCodecs.length > 0) {
-                  hints.push(`áudio ${audioCodecs.join('/')}`);
-                }
-                const codecNote = hints.length > 0 ? ` (${hints.join(', ')})` : '';
-                setPlaybackErrorDetail(
-                  `Este navegador não conseguiu reproduzir o formato ${movie.extension}${codecNote}${
-                    errCode ? ` [cód. ${errCode}]` : ''
-                  }. Navegadores como o Opera GX costumam bloquear codecs proprietários de .mkv/H.264/HEVC — tente abrir este site no Google Chrome ou Microsoft Edge, ou copie o caminho acima.`
-                );
-                setPlaybackError(true);
-              }}
-              className="w-full h-full max-h-[75vh] outline-none"
-            >
-              {subtitles.map((sub, idx) => (
-                <track
-                  key={sub.id}
-                  kind="subtitles"
-                  src={sub.vttUrl}
-                  srcLang={sub.language}
-                  label={sub.label}
-                  default={sub.id === activeSubId || (activeSubId === 'off' && idx === -1)}
-                />
-              ))}
-            </video>
+            <>
+              <video
+                key={objectUrl}
+                ref={videoRef}
+                src={objectUrl}
+                controls={!useMediabunnyEngine}
+                autoPlay
+                playsInline
+                preload="metadata"
+                onClick={useMediabunnyEngine ? handleTogglePlayPause : undefined}
+                onDoubleClick={useMediabunnyEngine ? handleToggleFullscreen : undefined}
+                onLoadedMetadata={(e) => {
+                  syncAudioTracks();
+                  setDuration(e.currentTarget.duration || 0);
+                }}
+                onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  scheduleHideControls();
+                }}
+                onPause={() => {
+                  setIsPlaying(false);
+                  setControlsVisible(true);
+                }}
+                onError={() => {
+                  const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
+                  const audioCodecs = embeddedTracks
+                    .filter((t) => t.kind === 'audio')
+                    .map((t) => t.codecId.replace(/^A_/, ''))
+                    .filter(Boolean);
+                  const errCode = videoRef.current?.error?.code;
+                  const hints: string[] = [];
+                  if (videoCodec.includes('HEVC') || videoCodec.includes('H265')) {
+                    hints.push('vídeo em HEVC/x265');
+                  } else if (videoCodec) {
+                    hints.push(`vídeo ${videoCodec.replace(/^V_/, '')}`);
+                  }
+                  if (audioCodecs.length > 0) {
+                    hints.push(`áudio ${audioCodecs.join('/')}`);
+                  }
+                  const codecNote = hints.length > 0 ? ` (${hints.join(', ')})` : '';
+                  setPlaybackErrorDetail(
+                    `Este navegador não conseguiu reproduzir o formato ${movie.extension}${codecNote}${
+                      errCode ? ` [cód. ${errCode}]` : ''
+                    }. Navegadores como o Opera GX costumam bloquear codecs proprietários de .mkv/H.264/HEVC — tente abrir este site no Google Chrome ou Microsoft Edge, ou copie o caminho acima.`
+                  );
+                  setPlaybackError(true);
+                }}
+                className={`w-full h-full outline-none ${
+                  isFullscreen ? 'max-h-screen' : 'max-h-[75vh]'
+                }`}
+              >
+                {subtitles.map((sub, idx) => (
+                  <track
+                    key={sub.id}
+                    kind="subtitles"
+                    src={sub.vttUrl}
+                    srcLang={sub.language}
+                    label={sub.label}
+                    default={sub.id === activeSubId || (activeSubId === 'off' && idx === -1)}
+                  />
+                ))}
+              </video>
+
+              {/* Unified Cinema Controls when Mediabunny Web Audio decoder is active */}
+              {useMediabunnyEngine && (
+                <div
+                  className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-10 pb-3 px-4 transition-opacity duration-200 ${
+                    controlsVisible || !isPlaying || mbStatus === 'suspended'
+                      ? 'opacity-100'
+                      : 'opacity-0 pointer-events-none'
+                  }`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Scrubber */}
+                  <div className="mb-2.5 flex items-center">
+                    <input
+                      type="range"
+                      min={0}
+                      max={duration || 0}
+                      step={0.25}
+                      value={currentTime}
+                      onChange={(e) => {
+                        const target = Number(e.target.value);
+                        setCurrentTime(target);
+                        if (videoRef.current) {
+                          videoRef.current.currentTime = target;
+                        }
+                        scheduleHideControls();
+                      }}
+                      aria-label="Linha do tempo do vídeo"
+                      style={{
+                        background: `linear-gradient(to right, #f59e0b ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
+                      }}
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-amber-400"
+                    />
+                  </div>
+
+                  {/* Action row */}
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 sm:gap-3">
+                      <button
+                        type="button"
+                        onClick={handleTogglePlayPause}
+                        className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors"
+                        aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                        title={isPlaying ? 'Pausar (Espaço)' : 'Reproduzir (Espaço)'}
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-4 w-4 fill-current" />
+                        ) : (
+                          <Play className="h-4 w-4 fill-current" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSeekBy(-10)}
+                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
+                        aria-label="Voltar 10 segundos"
+                        title="Voltar 10s"
+                      >
+                        <RotateCcw className="h-4 w-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSeekBy(10)}
+                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
+                        aria-label="Avançar 10 segundos"
+                        title="Avançar 10s"
+                      >
+                        <RotateCw className="h-4 w-4" />
+                      </button>
+
+                      {/* Unified Volume & Mute */}
+                      <div className="inline-flex items-center gap-1.5 pl-1">
+                        <button
+                          type="button"
+                          onClick={handleToggleEngineMute}
+                          className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors"
+                          aria-label={engineMuted ? 'Ativar áudio' : 'Silenciar áudio'}
+                          title={engineMuted ? 'Ativar áudio (M)' : 'Silenciar áudio (M)'}
+                        >
+                          {engineMuted || engineVolume === 0 ? (
+                            <VolumeX className="h-4 w-4 text-rose-400" />
+                          ) : (
+                            <Volume2 className="h-4 w-4 text-amber-400" />
+                          )}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={engineMuted ? 0 : engineVolume}
+                          onChange={(e) => handleVolumeSliderChange(Number(e.target.value))}
+                          aria-label="Volume"
+                          className="w-20 h-1 accent-amber-400 cursor-pointer"
+                        />
+                        <span className="font-mono tabular-nums text-[11px] text-slate-300 w-8">
+                          {Math.round((engineMuted ? 0 : engineVolume) * 100)}%
+                        </span>
+                      </div>
+
+                      <span className="font-mono tabular-nums text-xs text-slate-200 pl-1 whitespace-nowrap">
+                        {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {mbStatus === 'suspended' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            primeAudioContext();
+                            void mbPlayerRef.current?.unlockAudio();
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          Ativar som
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleToggleFullscreen}
+                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
+                        aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+                        title={isFullscreen ? 'Sair da tela cheia (F)' : 'Tela cheia (F)'}
+                      >
+                        {isFullscreen ? (
+                          <Minimize className="h-4 w-4" />
+                        ) : (
+                          <Maximize className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
           ) : (
             <div className="max-w-lg text-center px-6 py-10 space-y-4">
               <AlertCircle className="h-10 w-10 text-amber-400 mx-auto" />

@@ -28,6 +28,7 @@ import { PosterArtwork } from './components/PosterArtwork';
 import { ScanDriveModal } from './components/ScanDriveModal';
 import { SeriesDetailModal } from './components/SeriesDetailModal';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
+import { primeAudioContext } from './utils/mediabunnyAudioPlayer';
 import type {
   CatalogCandidate,
   DriveSource,
@@ -1289,6 +1290,7 @@ export default function App() {
   };
 
   const handlePlayMedia = async (entry: MovieEntry) => {
+    primeAudioContext();
     const [file, subs] = await Promise.all([
       getPlayableFile(
         entry.id,
