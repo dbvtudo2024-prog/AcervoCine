@@ -134,7 +134,10 @@ export async function inspectMediabunnyTracks(file: File): Promise<MediabunnyIns
     const mb = await ensureMediabunnyReady();
     input = new mb.Input({
       formats: mb.ALL_FORMATS,
-      source: new mb.BlobSource(file),
+      source: new mb.BlobSource(file, {
+        useStreamReader: false,
+        maxCacheSize: 16 * 1024 * 1024,
+      }),
     });
 
     const readable = await input.canRead();
@@ -300,7 +303,10 @@ export class MediabunnyAudioSyncPlayer {
 
     this.input = new mb.Input({
       formats: mb.ALL_FORMATS,
-      source: new mb.BlobSource(this.file),
+      source: new mb.BlobSource(this.file, {
+        useStreamReader: false,
+        maxCacheSize: 16 * 1024 * 1024,
+      }),
     });
 
     const tracks = await this.input.getAudioTracks();
@@ -617,6 +623,7 @@ export class MediabunnyAudioSyncPlayer {
       const gainNode = this.gainNode;
       if (!audioCtx || !gainNode) return;
 
+      let decodedBuffersCount = 0;
       try {
         while (!this.disposed && gen === this.loopGeneration) {
           // Keep max ~1.8s of decoded audio queued ahead to limit RAM usage on 2h+ movies
@@ -634,10 +641,25 @@ export class MediabunnyAudioSyncPlayer {
           }
 
           const step = await iterator.next();
-          if (step.done || this.disposed || gen !== this.loopGeneration || this.videoEl.paused) {
+          if (step.done) {
+            if (
+              decodedBuffersCount === 0 &&
+              !this.disposed &&
+              gen === this.loopGeneration &&
+              !this.videoEl.ended
+            ) {
+              this.callbacks?.onStatusChange?.(
+                'error',
+                'Não foi possível extrair amostras de áudio desta faixa.'
+              );
+            }
+            break;
+          }
+          if (this.disposed || gen !== this.loopGeneration || this.videoEl.paused) {
             break;
           }
 
+          decodedBuffersCount++;
           const { buffer, timestamp, duration } = step.value;
           const rate = Math.max(0.25, Math.min(4, this.videoEl.playbackRate || 1));
           const nowCtx = audioCtx.currentTime;

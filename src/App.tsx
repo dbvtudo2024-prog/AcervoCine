@@ -53,6 +53,7 @@ import {
 import {
   deleteDrive,
   deleteMovie,
+  deleteMoviesBatch,
   getAllDrives,
   getAllMovies,
   getDirectoryHandle,
@@ -318,6 +319,173 @@ function migrateEntry(raw: MovieEntry): {
   };
 }
 
+function scoreMovieEntry(m: MovieEntry): number {
+  let score = 0;
+  if (m.catalogStatus === 'manual') score += 100;
+  else if (m.catalogStatus === 'cataloged') score += 50;
+  else if (m.catalogStatus === 'unmatched') score += 10;
+  if (m.posterUrl) score += 20;
+  if (m.synopsis.trim()) score += 15;
+  if (m.hasFileHandle) score += 8;
+  if (m.franchise) score += 5;
+  if (m.watched) score += 3;
+  if (m.favorite) score += 3;
+  if (m.userRating > 0) score += 2;
+  return score;
+}
+
+function mergeDuplicateMoviePair(existing: MovieEntry, incoming: MovieEntry): MovieEntry {
+  const existingScore = scoreMovieEntry(existing);
+  const incomingScore = scoreMovieEntry(incoming);
+  const metaPrimary = existingScore >= incomingScore ? existing : incoming;
+  const metaSecondary = metaPrimary === existing ? incoming : existing;
+
+  // Prefer the file identity of whichever entry holds a valid handle or newer scan info
+  const locationSource =
+    incoming.hasFileHandle && !existing.hasFileHandle
+      ? incoming
+      : existing.hasFileHandle && !incoming.hasFileHandle
+        ? existing
+        : existing.addedAt >= incoming.addedAt
+          ? existing
+          : incoming;
+
+  return {
+    ...metaPrimary,
+    id: locationSource.id,
+    driveId: locationSource.driveId,
+    driveName: locationSource.driveName,
+    relativePath: locationSource.relativePath,
+    fileName: locationSource.fileName,
+    fileSizeBytes: locationSource.fileSizeBytes || metaPrimary.fileSizeBytes,
+    extension: locationSource.extension || metaPrimary.extension,
+    lastModified: Math.max(existing.lastModified, incoming.lastModified),
+    hasFileHandle: existing.hasFileHandle || incoming.hasFileHandle,
+    posterUrl: metaPrimary.posterUrl || metaSecondary.posterUrl,
+    synopsis: metaPrimary.synopsis.trim() ? metaPrimary.synopsis : metaSecondary.synopsis,
+    director: metaPrimary.director || metaSecondary.director,
+    cast: metaPrimary.cast.length > 0 ? metaPrimary.cast : metaSecondary.cast,
+    genres: metaPrimary.genres.length > 0 ? metaPrimary.genres : metaSecondary.genres,
+    runtimeMinutes: metaPrimary.runtimeMinutes ?? metaSecondary.runtimeMinutes,
+    franchise: metaPrimary.franchise ?? metaSecondary.franchise ?? null,
+    watched: existing.watched || incoming.watched,
+    favorite: existing.favorite || incoming.favorite,
+    userRating: Math.max(existing.userRating, incoming.userRating),
+    notes: existing.notes.trim() ? existing.notes : incoming.notes,
+    addedAt: Math.min(existing.addedAt, incoming.addedAt),
+  };
+}
+
+function isSameMediaDuplicate(a: MovieEntry, b: MovieEntry): boolean {
+  if (a.id === b.id) return true;
+  const pathA = normalizeRelativePathForDrive(a.relativePath, a.driveName).toLowerCase();
+  const pathB = normalizeRelativePathForDrive(b.relativePath, b.driveName).toLowerCase();
+  if (a.driveId === b.driveId && pathA === pathB) return true;
+
+  const nameA = a.fileName.normalize('NFC').toLowerCase();
+  const nameB = b.fileName.normalize('NFC').toLowerCase();
+  if (a.fileSizeBytes > 0 && a.fileSizeBytes === b.fileSizeBytes && nameA === nameB) {
+    return true;
+  }
+
+  if (a.fileSizeBytes > 1_048_576 && a.fileSizeBytes === b.fileSizeBytes && a.mediaType === b.mediaType) {
+    if (a.mediaType === 'series') {
+      return (
+        Boolean(a.seriesKey) &&
+        a.seriesKey === b.seriesKey &&
+        a.seasonNumber === b.seasonNumber &&
+        a.episodeNumber === b.episodeNumber
+      );
+    }
+    if (
+      a.driveId === b.driveId ||
+      titlesShareSignificantWords(a.title || a.parsedTitle, b.title || b.parsedTitle)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function deduplicateMovies(entries: MovieEntry[]): {
+  unique: MovieEntry[];
+  updated: MovieEntry[];
+  removedIds: string[];
+} {
+  const unique: MovieEntry[] = [];
+  const byId = new Map<string, number>();
+  const byDrivePath = new Map<string, number>();
+  const byNameSize = new Map<string, number>();
+  const byLargeSize = new Map<number, number[]>();
+  const updatedIds = new Set<string>();
+  const removedIds = new Set<string>();
+
+  const registerIndex = (item: MovieEntry, idx: number) => {
+    byId.set(item.id, idx);
+    const norm = normalizeRelativePathForDrive(item.relativePath, item.driveName).toLowerCase();
+    byDrivePath.set(`${item.driveId}::${norm}`, idx);
+    if (item.fileSizeBytes > 0) {
+      byNameSize.set(
+        `${item.fileName.normalize('NFC').toLowerCase()}::${item.fileSizeBytes}`,
+        idx
+      );
+    }
+    if (item.fileSizeBytes > 1_048_576) {
+      const list = byLargeSize.get(item.fileSizeBytes);
+      if (list) {
+        if (!list.includes(idx)) list.push(idx);
+      } else {
+        byLargeSize.set(item.fileSizeBytes, [idx]);
+      }
+    }
+  };
+
+  for (const item of entries) {
+    const norm = normalizeRelativePathForDrive(item.relativePath, item.driveName).toLowerCase();
+    const nameSizeKey = `${item.fileName.normalize('NFC').toLowerCase()}::${item.fileSizeBytes}`;
+
+    let matchIdx =
+      byId.get(item.id) ??
+      byDrivePath.get(`${item.driveId}::${norm}`) ??
+      (item.fileSizeBytes > 0 ? byNameSize.get(nameSizeKey) : undefined);
+
+    if (matchIdx === undefined && item.fileSizeBytes > 1_048_576) {
+      const candidates = byLargeSize.get(item.fileSizeBytes) ?? [];
+      for (const idx of candidates) {
+        if (isSameMediaDuplicate(unique[idx], item)) {
+          matchIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (matchIdx !== undefined) {
+      const prev = unique[matchIdx];
+      const merged = mergeDuplicateMoviePair(prev, item);
+      unique[matchIdx] = merged;
+      updatedIds.add(merged.id);
+      if (prev.id !== merged.id) removedIds.add(prev.id);
+      if (item.id !== merged.id) removedIds.add(item.id);
+      registerIndex(merged, matchIdx);
+    } else {
+      const nextIdx = unique.length;
+      unique.push(item);
+      registerIndex(item, nextIdx);
+    }
+  }
+
+  for (const keep of unique) {
+    removedIds.delete(keep.id);
+  }
+
+  return {
+    unique,
+    updated: unique.filter((m) => updatedIds.has(m.id)),
+    removedIds: Array.from(removedIds),
+  };
+}
+
 function buildSeriesGroups(entries: MovieEntry[]): SeriesGroup[] {
   const map = new Map<string, MovieEntry[]>();
   for (const item of entries) {
@@ -430,6 +598,7 @@ export default function App() {
   const cancelCatalogRef = useRef(false);
   const syncingRef = useRef(false);
   const lastAutoSyncRef = useRef(0);
+  const ingestQueueRef = useRef<Promise<void>>(Promise.resolve());
   const syncHandlesFnRef = useRef<((targetDrives?: DriveSource[]) => Promise<void>) | null>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
@@ -612,17 +781,31 @@ export default function App() {
           }
         }
 
-        itemsRef.current = migratedList;
+        const deduped = deduplicateMovies(migratedList);
+        const dedupedIdSet = new Set(deduped.unique.map((m) => m.id));
+        const toSaveMap = new Map<string, MovieEntry>();
+        for (const c of changedEntries) {
+          if (dedupedIdSet.has(c.id)) toSaveMap.set(c.id, c);
+        }
+        for (const u of deduped.updated) {
+          toSaveMap.set(u.id, u);
+        }
+
+        itemsRef.current = deduped.unique;
         drivesRef.current = loadedDrives;
-        setItems(migratedList);
+        setItems(deduped.unique);
         setDrives(loadedDrives);
         setLoadingDb(false);
 
-        if (changedEntries.length > 0) {
-          await saveMoviesBatch(changedEntries);
+        if (deduped.removedIds.length > 0) {
+          await deleteMoviesBatch(deduped.removedIds);
         }
-        if (active && pendingStartupCatalog.length > 0) {
-          await runCatalogQueue(pendingStartupCatalog);
+        if (toSaveMap.size > 0) {
+          await saveMoviesBatch(Array.from(toSaveMap.values()));
+        }
+        const pendingCatalogUnique = pendingStartupCatalog.filter((m) => dedupedIdSet.has(m.id));
+        if (active && pendingCatalogUnique.length > 0) {
+          await runCatalogQueue(pendingCatalogUnique);
         }
         if (active && loadedDrives.some((d) => d.kind === 'directory-handle')) {
           void syncHandlesFnRef.current?.(loadedDrives);
@@ -646,7 +829,8 @@ export default function App() {
       driveName: string,
       kind: DriveSource['kind'],
       scannedFiles: ScannedVideoFile[],
-      dirHandle?: FileSystemDirectoryHandle
+      dirHandle?: FileSystemDirectoryHandle,
+      isFullDriveScan = false
     ) => {
       if (scannedFiles.length === 0) {
         showNotice(
@@ -656,259 +840,375 @@ export default function App() {
         return;
       }
 
-      if (dirHandle) {
-        await saveDirectoryHandle(driveId, dirHandle);
-      }
-
-      const wasEmptyLibrary = itemsRef.current.length === 0;
-      const existingMap = new Map(itemsRef.current.map((m) => [m.id, m]));
-      const existingByNormPath = new Map<string, MovieEntry>();
-      const existingByNameSize = new Map<string, MovieEntry>();
-      for (const m of itemsRef.current) {
-        const norm = normalizeRelativePathForDrive(m.relativePath, m.driveName || driveName).toLowerCase();
-        existingByNormPath.set(`${m.driveId}::${norm}`, m);
-        existingByNameSize.set(`${m.fileName.toLowerCase()}::${m.fileSizeBytes}`, m);
-      }
-
-      const now = Date.now();
-      const mergedEntries: MovieEntry[] = [];
-      const toCatalog: MovieEntry[] = [];
-      let totalBytes = 0;
+      let toCatalog: MovieEntry[] = [];
+      let mergedCount = 0;
       let newCount = 0;
 
-      for (const sf of scannedFiles) {
-        totalBytes += sf.fileSizeBytes;
-        const sfNormPath = normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase();
-        const existing =
-          existingMap.get(sf.id) ??
-          existingByNormPath.get(`${driveId}::${sfNormPath}`) ??
-          existingByNameSize.get(`${sf.fileName.toLowerCase()}::${sf.fileSizeBytes}`);
-        const canonicalId = existing ? existing.id : sf.id;
-
-        if (sf.file) {
-          setSessionFile(canonicalId, sf.file, {
-            driveId,
-            driveName,
-            relativePath: sf.relativePath,
-          });
-        }
-        if (sf.fileHandle) {
-          await saveFileHandle(canonicalId, sf.fileHandle);
-        }
-        if (sf.subtitleFiles && sf.subtitleFiles.length > 0) {
-          const subFiles = sf.subtitleFiles
-            .map((s) => s.file)
-            .filter((f): f is File => Boolean(f));
-          const subHandles = sf.subtitleFiles
-            .map((s) => s.fileHandle)
-            .filter((h): h is FileSystemFileHandle => Boolean(h));
-          if (subFiles.length > 0) {
-            setSessionSubtitles(canonicalId, subFiles);
+      const runSerializedIngest = ingestQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (dirHandle) {
+            await saveDirectoryHandle(driveId, dirHandle);
           }
-          if (subHandles.length > 0) {
-            await saveSubtitleHandles(canonicalId, subHandles);
+
+          const wasEmptyLibrary = itemsRef.current.length === 0;
+          const existingMap = new Map(itemsRef.current.map((m) => [m.id, m]));
+          const existingByNormPath = new Map<string, MovieEntry>();
+          const existingByNameSize = new Map<string, MovieEntry>();
+          const existingByDriveLargeSize = new Map<number, MovieEntry>();
+          for (const m of itemsRef.current) {
+            const norm = normalizeRelativePathForDrive(
+              m.relativePath,
+              m.driveName || driveName
+            ).toLowerCase();
+            existingByNormPath.set(`${m.driveId}::${norm}`, m);
+            if (m.fileSizeBytes > 0) {
+              existingByNameSize.set(
+                `${m.fileName.normalize('NFC').toLowerCase()}::${m.fileSizeBytes}`,
+                m
+              );
+            }
+            if (m.driveId === driveId && m.fileSizeBytes > 1_048_576) {
+              existingByDriveLargeSize.set(m.fileSizeBytes, m);
+            }
           }
-        }
 
-        const parsed = parseMovieFilename(sf.fileName, sf.relativePath);
+          const now = Date.now();
+          const mergedEntries: MovieEntry[] = [];
+          const seenCanonicalIds = new Set<string>();
+          const seenBatchNameSizes = new Set<string>();
+          let totalBytes = 0;
 
-        if (existing) {
-          const shouldReclassifyToSeries =
-            existing.catalogStatus !== 'manual' &&
-            parsed.mediaType === 'series' &&
-            existing.mediaType !== 'series';
+          for (const sf of scannedFiles) {
+            const sfNormPath = normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase();
+            const sfNameSizeKey = `${sf.fileName.normalize('NFC').toLowerCase()}::${sf.fileSizeBytes}`;
+            const existing =
+              existingMap.get(sf.id) ??
+              existingByNormPath.get(`${driveId}::${sfNormPath}`) ??
+              (sf.fileSizeBytes > 0 ? existingByNameSize.get(sfNameSizeKey) : undefined) ??
+              (sf.fileSizeBytes > 1_048_576
+                ? existingByDriveLargeSize.get(sf.fileSizeBytes)
+                : undefined);
+            const canonicalId = existing ? existing.id : sf.id;
 
-          const refreshed: MovieEntry = shouldReclassifyToSeries
-            ? {
-                ...existing,
+            // Skip duplicate entries resolving to the same canonical movie or identical file in the same batch
+            if (
+              seenCanonicalIds.has(canonicalId) ||
+              (sf.fileSizeBytes > 0 && seenBatchNameSizes.has(sfNameSizeKey))
+            ) {
+              continue;
+            }
+            seenCanonicalIds.add(canonicalId);
+            if (sf.fileSizeBytes > 0) {
+              seenBatchNameSizes.add(sfNameSizeKey);
+            }
+            totalBytes += sf.fileSizeBytes;
+
+            if (sf.file) {
+              setSessionFile(canonicalId, sf.file, {
                 driveId,
                 driveName,
                 relativePath: sf.relativePath,
-                mediaType: 'series',
-                seriesKey: makeSeriesKey(parsed.parsedTitle),
-                seasonNumber: parsed.seasonNumber ?? 1,
-                episodeNumber: parsed.episodeNumber ?? 1,
-                episodeTitle: existing.episodeTitle || parsed.episodeTitle,
+              });
+            }
+            if (sf.fileHandle) {
+              await saveFileHandle(canonicalId, sf.fileHandle);
+            }
+            if (sf.subtitleFiles && sf.subtitleFiles.length > 0) {
+              const subFiles = sf.subtitleFiles
+                .map((s) => s.file)
+                .filter((f): f is File => Boolean(f));
+              const subHandles = sf.subtitleFiles
+                .map((s) => s.fileHandle)
+                .filter((h): h is FileSystemFileHandle => Boolean(h));
+              if (subFiles.length > 0) {
+                setSessionSubtitles(canonicalId, subFiles);
+              }
+              if (subHandles.length > 0) {
+                await saveSubtitleHandles(canonicalId, subHandles);
+              }
+            }
+
+            const parsed = parseMovieFilename(sf.fileName, sf.relativePath);
+
+            if (existing) {
+              const shouldReclassifyToSeries =
+                existing.catalogStatus !== 'manual' &&
+                parsed.mediaType === 'series' &&
+                existing.mediaType !== 'series';
+
+              const refreshed: MovieEntry = shouldReclassifyToSeries
+                ? {
+                    ...existing,
+                    driveId,
+                    driveName,
+                    relativePath: sf.relativePath,
+                    fileName: sf.fileName,
+                    mediaType: 'series',
+                    seriesKey: makeSeriesKey(parsed.parsedTitle),
+                    seasonNumber: parsed.seasonNumber ?? 1,
+                    episodeNumber: parsed.episodeNumber ?? 1,
+                    episodeTitle: existing.episodeTitle || parsed.episodeTitle,
+                    parsedTitle: parsed.parsedTitle,
+                    parsedYear: parsed.parsedYear ?? existing.parsedYear,
+                    title: parsed.parsedTitle,
+                    originalTitle: parsed.parsedTitle,
+                    catalogStatus: 'pending',
+                    fileSizeBytes: sf.fileSizeBytes,
+                    lastModified: sf.lastModified,
+                    hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
+                  }
+                : {
+                    ...existing,
+                    driveId,
+                    driveName,
+                    relativePath: sf.relativePath,
+                    fileName: sf.fileName,
+                    franchise:
+                      existing.franchiseVersion === 5
+                        ? existing.franchise
+                        : detectFranchise({
+                            title: existing.title,
+                            originalTitle: existing.originalTitle,
+                            fileName: sf.fileName,
+                            relativePath: sf.relativePath,
+                            synopsis: existing.synopsis,
+                            year: existing.year ?? parsed.parsedYear,
+                            mediaType: existing.mediaType,
+                          }),
+                    franchiseVersion: 5,
+                    fileSizeBytes: sf.fileSizeBytes,
+                    lastModified: sf.lastModified,
+                    hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
+                  };
+              mergedEntries.push(refreshed);
+              if (refreshed.catalogStatus === 'pending' || refreshed.catalogStatus === 'unmatched') {
+                toCatalog.push(refreshed);
+              }
+            } else {
+              newCount++;
+              const seriesKey =
+                parsed.mediaType === 'series' ? makeSeriesKey(parsed.parsedTitle) : null;
+              const entry: MovieEntry = {
+                id: canonicalId,
+                driveId,
+                driveName,
+                relativePath: sf.relativePath,
+                fileName: sf.fileName,
+                fileSizeBytes: sf.fileSizeBytes,
+                extension: parsed.extension,
+                lastModified: sf.lastModified,
+                mediaType: parsed.mediaType,
+                franchise: detectFranchise({
+                  title: parsed.parsedTitle,
+                  fileName: sf.fileName,
+                  relativePath: sf.relativePath,
+                  year: parsed.parsedYear,
+                  mediaType: parsed.mediaType,
+                }),
+                franchiseVersion: 5,
+                seriesKey,
+                seasonNumber: parsed.seasonNumber,
+                episodeNumber: parsed.episodeNumber,
+                episodeTitle: parsed.episodeTitle,
                 parsedTitle: parsed.parsedTitle,
-                parsedYear: parsed.parsedYear ?? existing.parsedYear,
+                parsedYear: parsed.parsedYear,
+                resolution: parsed.resolution,
+                codec: parsed.codec,
+                sourceType: parsed.sourceType,
+                audioInfo: parsed.audioInfo,
                 title: parsed.parsedTitle,
                 originalTitle: parsed.parsedTitle,
+                year: parsed.parsedYear,
+                synopsis: '',
+                posterUrl: null,
+                director: '',
+                cast: [],
+                genres: [],
+                runtimeMinutes: null,
                 catalogStatus: 'pending',
-                fileSizeBytes: sf.fileSizeBytes,
-                lastModified: sf.lastModified,
-                hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
+                catalogSource: '',
+                ptBrVerified: true,
+                ptBrTitleVersion: 5,
+                watched: false,
+                favorite: false,
+                userRating: 0,
+                notes: '',
+                addedAt: now,
+                hasFileHandle: Boolean(sf.fileHandle),
+              };
+              mergedEntries.push(entry);
+              toCatalog.push(entry);
+            }
+          }
+
+          // When rescanning a full folder/drive, prune stale records from that drive that no longer exist on disk
+          const staleDriveEntries = isFullDriveScan
+            ? itemsRef.current.filter((m) => m.driveId === driveId && !seenCanonicalIds.has(m.id))
+            : [];
+          const staleDriveIds = new Set(staleDriveEntries.map((m) => m.id));
+
+          // Preserve user/catalog metadata if a file in the same drive was replaced with a new version
+          if (staleDriveEntries.length > 0) {
+            for (let i = 0; i < mergedEntries.length; i++) {
+              const item = mergedEntries[i];
+              if (item.catalogStatus !== 'pending' || item.posterUrl) continue;
+              const replacedOld = staleDriveEntries.find(
+                (old) =>
+                  old.mediaType === item.mediaType &&
+                  (item.mediaType === 'series'
+                    ? old.seriesKey === item.seriesKey &&
+                      old.seasonNumber === item.seasonNumber &&
+                      old.episodeNumber === item.episodeNumber
+                    : old.parsedTitle.toLowerCase() === item.parsedTitle.toLowerCase() &&
+                      (old.parsedYear === item.parsedYear || !old.parsedYear || !item.parsedYear))
+              );
+              if (replacedOld) {
+                mergedEntries[i] = {
+                  ...item,
+                  title: replacedOld.title || item.title,
+                  originalTitle: replacedOld.originalTitle || item.originalTitle,
+                  year: replacedOld.year ?? item.year,
+                  synopsis: replacedOld.synopsis || item.synopsis,
+                  posterUrl: replacedOld.posterUrl || item.posterUrl,
+                  director: replacedOld.director || item.director,
+                  cast: replacedOld.cast.length > 0 ? replacedOld.cast : item.cast,
+                  genres: replacedOld.genres.length > 0 ? replacedOld.genres : item.genres,
+                  runtimeMinutes: replacedOld.runtimeMinutes ?? item.runtimeMinutes,
+                  franchise: replacedOld.franchise ?? item.franchise,
+                  catalogStatus: replacedOld.catalogStatus,
+                  catalogSource: replacedOld.catalogSource,
+                  watched: replacedOld.watched,
+                  favorite: replacedOld.favorite,
+                  userRating: replacedOld.userRating,
+                  notes: replacedOld.notes,
+                };
               }
-            : {
-                ...existing,
+            }
+            const catalogSkipIds = new Set(
+              mergedEntries
+                .filter((m) => m.catalogStatus !== 'pending' && m.catalogStatus !== 'unmatched')
+                .map((m) => m.id)
+            );
+            toCatalog = toCatalog.filter((m) => !catalogSkipIds.has(m.id));
+          }
+
+          const untouched = itemsRef.current.filter(
+            (m) => !seenCanonicalIds.has(m.id) && !staleDriveIds.has(m.id)
+          );
+          const deduped = deduplicateMovies([...mergedEntries, ...untouched]);
+          const dedupedUniqueIds = new Set(deduped.unique.map((m) => m.id));
+          toCatalog = toCatalog.filter((m) => dedupedUniqueIds.has(m.id));
+          const allRemovedIds = Array.from(
+            new Set([...staleDriveIds, ...deduped.removedIds])
+          );
+
+          mergedCount = mergedEntries.length;
+
+          const driveRecord: DriveSource = {
+            id: driveId,
+            name: driveName,
+            kind,
+            movieCount: mergedEntries.length,
+            totalBytes,
+            lastScannedAt: now,
+          };
+
+          await saveDrive(driveRecord);
+          if (allRemovedIds.length > 0) {
+            await deleteMoviesBatch(allRemovedIds);
+          }
+          await saveMoviesBatch(
+            deduped.unique.filter(
+              (m) => seenCanonicalIds.has(m.id) || deduped.updated.some((u) => u.id === m.id)
+            )
+          );
+
+          setDrives((prev) => {
+            const filtered = prev.filter((d) => d.id !== driveId);
+            const next = [driveRecord, ...filtered];
+            drivesRef.current = next;
+            return next;
+          });
+
+          itemsRef.current = deduped.unique;
+          setItems((prev) => {
+            const incomingIds = new Set(mergedEntries.map((m) => m.id));
+            const prevUntouched = prev.filter(
+              (m) => !incomingIds.has(m.id) && !staleDriveIds.has(m.id)
+            );
+            const next = deduplicateMovies([...mergedEntries, ...prevUntouched]).unique;
+            itemsRef.current = next;
+            return next;
+          });
+
+          if (wasEmptyLibrary && !playerMovieRef.current) {
+            const hasMovies = mergedEntries.some((m) => m.mediaType === 'movie');
+            const hasSeries = mergedEntries.some((m) => m.mediaType === 'series');
+            setSelectedDriveId(null);
+            setSelectedGenre(null);
+            if (!hasMovies && hasSeries) {
+              setNavFilter('series');
+            } else {
+              setNavFilter('movies');
+            }
+          }
+
+          if (playerMovieRef.current) {
+            const activePlayer = playerMovieRef.current;
+            const activeNorm = normalizeRelativePathForDrive(
+              activePlayer.relativePath,
+              activePlayer.driveName
+            ).toLowerCase();
+            const matchedFile =
+              scannedFiles.find((sf) => sf.id === activePlayer.id) ??
+              scannedFiles.find(
+                (sf) =>
+                  normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase() === activeNorm
+              ) ??
+              scannedFiles.find(
+                (sf) =>
+                  sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase() &&
+                  sf.fileSizeBytes === activePlayer.fileSizeBytes
+              ) ??
+              scannedFiles.find(
+                (sf) => sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase()
+              );
+            const matchedLiveFile =
+              matchedFile?.file ??
+              (matchedFile?.fileHandle
+                ? await matchedFile.fileHandle.getFile().catch(() => null)
+                : null);
+
+            if (matchedLiveFile) {
+              setSessionFile(activePlayer.id, matchedLiveFile, {
                 driveId,
                 driveName,
-                relativePath: sf.relativePath,
-                franchise:
-                  existing.franchiseVersion === 5
-                    ? existing.franchise
-                    : detectFranchise({
-                        title: existing.title,
-                        originalTitle: existing.originalTitle,
-                        fileName: sf.fileName,
-                        relativePath: sf.relativePath,
-                        synopsis: existing.synopsis,
-                        year: existing.year ?? parsed.parsedYear,
-                        mediaType: existing.mediaType,
-                      }),
-                franchiseVersion: 5,
-                fileSizeBytes: sf.fileSizeBytes,
-                lastModified: sf.lastModified,
-                hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
-              };
-          mergedEntries.push(refreshed);
-          if (refreshed.catalogStatus === 'pending' || refreshed.catalogStatus === 'unmatched') {
-            toCatalog.push(refreshed);
+                relativePath: matchedFile?.relativePath ?? activePlayer.relativePath,
+              });
+              setPlayerFile(matchedLiveFile);
+            } else {
+              const restored = await getPlayableFile(
+                activePlayer.id,
+                activePlayer.driveId,
+                activePlayer.relativePath,
+                activePlayer.driveName,
+                activePlayer.fileName,
+                activePlayer.fileSizeBytes
+              );
+              if (restored) setPlayerFile(restored);
+            }
+            const restoredSubs = await getPlayableSubtitles(
+              activePlayer.id,
+              activePlayer.driveId,
+              activePlayer.relativePath
+            );
+            if (restoredSubs.length > 0) setPlayerSubtitles(restoredSubs);
           }
-        } else {
-          newCount++;
-          const seriesKey =
-            parsed.mediaType === 'series' ? makeSeriesKey(parsed.parsedTitle) : null;
-          const entry: MovieEntry = {
-            id: canonicalId,
-            driveId,
-            driveName,
-            relativePath: sf.relativePath,
-            fileName: sf.fileName,
-            fileSizeBytes: sf.fileSizeBytes,
-            extension: parsed.extension,
-            lastModified: sf.lastModified,
-            mediaType: parsed.mediaType,
-            franchise: detectFranchise({
-              title: parsed.parsedTitle,
-              fileName: sf.fileName,
-              relativePath: sf.relativePath,
-              year: parsed.parsedYear,
-              mediaType: parsed.mediaType,
-            }),
-            franchiseVersion: 5,
-            seriesKey,
-            seasonNumber: parsed.seasonNumber,
-            episodeNumber: parsed.episodeNumber,
-            episodeTitle: parsed.episodeTitle,
-            parsedTitle: parsed.parsedTitle,
-            parsedYear: parsed.parsedYear,
-            resolution: parsed.resolution,
-            codec: parsed.codec,
-            sourceType: parsed.sourceType,
-            audioInfo: parsed.audioInfo,
-            title: parsed.parsedTitle,
-            originalTitle: parsed.parsedTitle,
-            year: parsed.parsedYear,
-            synopsis: '',
-            posterUrl: null,
-            director: '',
-            cast: [],
-            genres: [],
-            runtimeMinutes: null,
-            catalogStatus: 'pending',
-            catalogSource: '',
-            ptBrVerified: true,
-            ptBrTitleVersion: 5,
-            watched: false,
-            favorite: false,
-            userRating: 0,
-            notes: '',
-            addedAt: now,
-            hasFileHandle: Boolean(sf.fileHandle),
-          };
-          mergedEntries.push(entry);
-          toCatalog.push(entry);
-        }
-      }
+        });
 
-      const driveRecord: DriveSource = {
-        id: driveId,
-        name: driveName,
-        kind,
-        movieCount: mergedEntries.length,
-        totalBytes,
-        lastScannedAt: now,
-      };
-
-      await saveDrive(driveRecord);
-      await saveMoviesBatch(mergedEntries);
-
-      setDrives((prev) => {
-        const filtered = prev.filter((d) => d.id !== driveId);
-        const next = [driveRecord, ...filtered];
-        drivesRef.current = next;
-        return next;
-      });
-
-      setItems((prev) => {
-        const incomingIds = new Set(mergedEntries.map((m) => m.id));
-        const untouched = prev.filter((m) => !incomingIds.has(m.id));
-        const next = [...mergedEntries, ...untouched];
-        itemsRef.current = next;
-        return next;
-      });
-
-      if (wasEmptyLibrary && !playerMovieRef.current) {
-        const hasMovies = mergedEntries.some((m) => m.mediaType === 'movie');
-        const hasSeries = mergedEntries.some((m) => m.mediaType === 'series');
-        setSelectedDriveId(null);
-        setSelectedGenre(null);
-        if (!hasMovies && hasSeries) {
-          setNavFilter('series');
-        } else {
-          setNavFilter('movies');
-        }
-      }
-
-      if (playerMovieRef.current) {
-        const activePlayer = playerMovieRef.current;
-        const activeNorm = normalizeRelativePathForDrive(
-          activePlayer.relativePath,
-          activePlayer.driveName
-        ).toLowerCase();
-        const matchedFile =
-          scannedFiles.find((sf) => sf.id === activePlayer.id) ??
-          scannedFiles.find(
-            (sf) =>
-              normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase() === activeNorm
-          ) ??
-          scannedFiles.find(
-            (sf) =>
-              sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase() &&
-              sf.fileSizeBytes === activePlayer.fileSizeBytes
-          ) ??
-          scannedFiles.find(
-            (sf) => sf.fileName.toLowerCase() === activePlayer.fileName.toLowerCase()
-          );
-        const matchedLiveFile =
-          matchedFile?.file ??
-          (matchedFile?.fileHandle ? await matchedFile.fileHandle.getFile().catch(() => null) : null);
-
-        if (matchedLiveFile) {
-          setSessionFile(activePlayer.id, matchedLiveFile, {
-            driveId,
-            driveName,
-            relativePath: matchedFile?.relativePath ?? activePlayer.relativePath,
-          });
-          setPlayerFile(matchedLiveFile);
-        } else {
-          const restored = await getPlayableFile(
-            activePlayer.id,
-            activePlayer.driveId,
-            activePlayer.relativePath,
-            activePlayer.driveName,
-            activePlayer.fileName,
-            activePlayer.fileSizeBytes
-          );
-          if (restored) setPlayerFile(restored);
-        }
-        const restoredSubs = await getPlayableSubtitles(
-          activePlayer.id,
-          activePlayer.driveId,
-          activePlayer.relativePath
-        );
-        if (restoredSubs.length > 0) setPlayerSubtitles(restoredSubs);
-      }
+      ingestQueueRef.current = runSerializedIngest;
+      await runSerializedIngest;
 
       if (newCount > 0) {
         showNotice(
@@ -922,7 +1222,7 @@ export default function App() {
       } else if (newCount === 0) {
         showNotice(
           'info',
-          `Nenhum item novo em "${driveName}" (${mergedEntries.length} arquivos verificados).`
+          `Nenhum item novo em "${driveName}" (${mergedCount} arquivos verificados).`
         );
       }
     },
@@ -956,9 +1256,68 @@ export default function App() {
             }
             const scannedFiles = await scanDirectoryHandle(handle, drv.id, drv.name);
             const existingIds = new Set(itemsRef.current.map((m) => m.id));
-            const hasNewFiles = scannedFiles.some((sf) => !existingIds.has(sf.id));
-            if (hasNewFiles) {
-              await ingestScannedFiles(drv.id, drv.name, 'directory-handle', scannedFiles, handle);
+            const existingNormPaths = new Set(
+              itemsRef.current.map(
+                (m) =>
+                  `${m.driveId}::${normalizeRelativePathForDrive(
+                    m.relativePath,
+                    m.driveName
+                  ).toLowerCase()}`
+              )
+            );
+            const existingNameSizes = new Set(
+              itemsRef.current
+                .filter((m) => m.fileSizeBytes > 0)
+                .map((m) => `${m.fileName.normalize('NFC').toLowerCase()}::${m.fileSizeBytes}`)
+            );
+            const hasNewFiles = scannedFiles.some((sf) => {
+              if (existingIds.has(sf.id)) return false;
+              const norm = normalizeRelativePathForDrive(sf.relativePath, drv.name).toLowerCase();
+              if (existingNormPaths.has(`${drv.id}::${norm}`)) return false;
+              if (
+                sf.fileSizeBytes > 0 &&
+                existingNameSizes.has(`${sf.fileName.normalize('NFC').toLowerCase()}::${sf.fileSizeBytes}`)
+              ) {
+                return false;
+              }
+              return true;
+            });
+
+            const scannedIds = new Set(scannedFiles.map((sf) => sf.id));
+            const scannedNormPaths = new Set(
+              scannedFiles.map(
+                (sf) =>
+                  `${drv.id}::${normalizeRelativePathForDrive(sf.relativePath, drv.name).toLowerCase()}`
+              )
+            );
+            const scannedNameSizes = new Set(
+              scannedFiles
+                .filter((sf) => sf.fileSizeBytes > 0)
+                .map((sf) => `${sf.fileName.normalize('NFC').toLowerCase()}::${sf.fileSizeBytes}`)
+            );
+            const hasRemovedFiles = itemsRef.current.some((m) => {
+              if (m.driveId !== drv.id) return false;
+              if (scannedIds.has(m.id)) return false;
+              const norm = normalizeRelativePathForDrive(m.relativePath, m.driveName).toLowerCase();
+              if (scannedNormPaths.has(`${drv.id}::${norm}`)) return false;
+              if (
+                m.fileSizeBytes > 0 &&
+                scannedNameSizes.has(`${m.fileName.normalize('NFC').toLowerCase()}::${m.fileSizeBytes}`)
+              ) {
+                return false;
+              }
+              return true;
+            });
+
+            if (hasNewFiles || hasRemovedFiles) {
+              await ingestScannedFiles(
+                drv.id,
+                drv.name,
+                'directory-handle',
+                scannedFiles,
+                handle,
+                true
+              );
             }
           } catch {
             // Skip inaccessible handle silently
@@ -1019,7 +1378,14 @@ export default function App() {
         }
       );
       setScanningLabel(null);
-      await ingestScannedFiles(driveId, dirHandle.name, 'directory-handle', scannedFiles, dirHandle);
+      await ingestScannedFiles(
+        driveId,
+        dirHandle.name,
+        'directory-handle',
+        scannedFiles,
+        dirHandle,
+        true
+      );
     } catch (err) {
       setScanningLabel(null);
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1064,7 +1430,7 @@ export default function App() {
         setScanningLabel(`Reescaneando "${drive.name}" (${count} vídeos)...`);
       });
       setScanningLabel(null);
-      await ingestScannedFiles(drive.id, drive.name, 'directory-handle', scannedFiles, handle);
+      await ingestScannedFiles(drive.id, drive.name, 'directory-handle', scannedFiles, handle, true);
     } catch {
       setScanningLabel(null);
       showNotice('error', `Não foi possível acessar "${drive.name}" novamente.`);
@@ -1087,26 +1453,26 @@ export default function App() {
     setScanningLabel('Lendo pasta selecionada...');
     const { driveId, driveName, files } = scanFileList(fileList);
     setScanningLabel(null);
-    await ingestScannedFiles(driveId, driveName, 'folder-upload', files);
+    await ingestScannedFiles(driveId, driveName, 'folder-upload', files, undefined, true);
   };
 
   const handleScanFilesInput = async (fileList: FileList) => {
     setScanningLabel('Lendo arquivos selecionados...');
     const { driveId, driveName, files } = scanFileList(fileList);
     setScanningLabel(null);
-    await ingestScannedFiles(driveId, driveName, 'folder-upload', files);
+    await ingestScannedFiles(driveId, driveName, 'folder-upload', files, undefined, false);
   };
 
   const handleDropDataTransfer = async (dataTransfer: DataTransfer) => {
     setScanningLabel('Analisando pastas e arquivos arrastados...');
     const { driveId, driveName, files } = await scanDataTransfer(dataTransfer);
     setScanningLabel(null);
-    await ingestScannedFiles(driveId, driveName, 'folder-upload', files);
+    await ingestScannedFiles(driveId, driveName, 'folder-upload', files, undefined, false);
   };
 
   const handleRunSampleScan = async () => {
     const { driveId, driveName, files } = createSampleDriveScan();
-    await ingestScannedFiles(driveId, driveName, 'sample-list', files);
+    await ingestScannedFiles(driveId, driveName, 'sample-list', files, undefined, true);
   };
 
   const handleRemoveDrive = async (drive: DriveSource) => {
@@ -1350,11 +1716,15 @@ export default function App() {
           return [...parsed.drives!, ...prev.filter((d) => !ids.has(d.id))];
         });
       }
-      await saveMoviesBatch(normalized);
-      setItems((prev) => {
-        const ids = new Set(normalized.map((m) => m.id));
-        return [...normalized, ...prev.filter((m) => !ids.has(m.id))];
-      });
+      const deduped = deduplicateMovies([...normalized, ...itemsRef.current]);
+      if (deduped.removedIds.length > 0) {
+        await deleteMoviesBatch(deduped.removedIds);
+      }
+      const normIds = new Set(normalized.map((m) => m.id));
+      const updatedIds = new Set(deduped.updated.map((m) => m.id));
+      await saveMoviesBatch(deduped.unique.filter((m) => normIds.has(m.id) || updatedIds.has(m.id)));
+      itemsRef.current = deduped.unique;
+      setItems(deduped.unique);
       showNotice('info', `${normalized.length} arquivos importados com sucesso.`);
     } catch {
       showNotice('error', 'Não foi possível ler este arquivo de backup JSON.');

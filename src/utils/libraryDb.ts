@@ -15,9 +15,9 @@ const sessionFileByNameMap = new Map<string, File>();
 const sessionSubtitleMap = new Map<string, File[]>();
 
 export function normalizeRelativePathForDrive(relativePath: string, driveName?: string): string {
-  const clean = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const clean = relativePath.normalize('NFC').replace(/\\/g, '/').replace(/^\/+/, '');
   if (driveName) {
-    const prefix = `${driveName}/`;
+    const prefix = `${driveName.normalize('NFC')}/`;
     if (clean.toLowerCase().startsWith(prefix.toLowerCase())) {
       return clean.slice(prefix.length);
     }
@@ -105,8 +105,28 @@ export async function saveMoviesBatch(movies: MovieEntry[]): Promise<void> {
 
 export async function deleteMovie(movieId: string): Promise<void> {
   sessionFileMap.delete(movieId);
+  sessionSubtitleMap.delete(movieId);
   await txPromise(STORE_MOVIES, 'readwrite', (store) => store.delete(movieId));
   await txPromise(STORE_HANDLES, 'readwrite', (store) => store.delete(`file:${movieId}`));
+}
+
+export async function deleteMoviesBatch(movieIds: string[]): Promise<void> {
+  if (movieIds.length === 0) return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_MOVIES, STORE_HANDLES], 'readwrite');
+    const movieStore = tx.objectStore(STORE_MOVIES);
+    const handleStore = tx.objectStore(STORE_HANDLES);
+    for (const id of movieIds) {
+      sessionFileMap.delete(id);
+      sessionSubtitleMap.delete(id);
+      movieStore.delete(id);
+      handleStore.delete(`file:${id}`);
+      handleStore.delete(`subs:${id}`);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function deleteMoviesByDrive(driveId: string): Promise<void> {

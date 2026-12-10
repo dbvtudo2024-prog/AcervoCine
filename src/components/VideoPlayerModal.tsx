@@ -213,16 +213,28 @@ export function VideoPlayerModal({
       setMbTracks(result.tracks);
       if (result.tracks.length === 0) return;
 
-      const recIdx = result.recommendedTrackIndex;
-      selectedMbTrackRef.current = recIdx;
-      setSelectedMbTrackIndex(recIdx);
-
-      const recTrack = result.tracks[recIdx];
+      let chosenIdx = result.recommendedTrackIndex;
+      let recTrack = result.tracks[chosenIdx];
       const nativeAudioCount = videoRef.current?.audioTracks?.length ?? 0;
+
+      // If recommended track cannot decode in WebCodecs (e.g., Opera GX lacking proprietary AAC)
+      // and primary track 0 uses AC-3/DTS/unsupported codec, fall back to a WASM-decodable track
+      // instead of letting native <video> play silent track 0.
+      if (recTrack && !recTrack.canDecode && result.tracks[0]?.isBrowserUnsupportedCodec) {
+        const decodableAlt = result.tracks.find((t) => t.canDecode);
+        if (decodableAlt) {
+          chosenIdx = decodableAlt.index;
+          recTrack = decodableAlt;
+        }
+      }
+
+      selectedMbTrackRef.current = chosenIdx;
+      setSelectedMbTrackIndex(chosenIdx);
+
       const needsDecoderForCodec = Boolean(recTrack?.isBrowserUnsupportedCodec && recTrack.canDecode);
       const needsDecoderForPtDefault =
         result.tracks.length > 1 &&
-        recIdx !== 0 &&
+        chosenIdx !== 0 &&
         nativeAudioCount <= 1 &&
         Boolean(recTrack?.canDecode);
 
@@ -248,6 +260,9 @@ export function VideoPlayerModal({
       if (mbPlayerRef.current) {
         mbPlayerRef.current.dispose();
         mbPlayerRef.current = null;
+      }
+      if (!useMediabunnyEngine && videoRef.current) {
+        videoRef.current.muted = false;
       }
       return;
     }
@@ -819,6 +834,9 @@ export function VideoPlayerModal({
                 onClick={useMediabunnyEngine ? handleTogglePlayPause : undefined}
                 onDoubleClick={useMediabunnyEngine ? handleToggleFullscreen : undefined}
                 onLoadedMetadata={(e) => {
+                  if (!useMediabunnyEngine && e.currentTarget.muted) {
+                    e.currentTarget.muted = false;
+                  }
                   syncAudioTracks();
                   setDuration(e.currentTarget.duration || 0);
                 }}
