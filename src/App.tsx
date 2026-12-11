@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   Check,
+  Clock,
   Download,
   Edit3,
   Eye,
@@ -75,8 +77,17 @@ import {
   setSessionFile,
   setSessionSubtitles,
 } from './utils/libraryDb';
+import { buildOrderedMcuList, type McuOrderMode } from './utils/mcuOrder';
 
-type NavFilter = 'movies' | 'dc' | 'marvel' | 'series' | 'unwatched' | 'favorites' | 'pending';
+type NavFilter =
+  | 'movies'
+  | 'dc'
+  | 'marvel'
+  | 'series'
+  | 'watched'
+  | 'unwatched'
+  | 'favorites'
+  | 'pending';
 type SortOption = 'added' | 'title' | 'year' | 'size' | 'rating';
 type ViewMode = 'grid' | 'table';
 
@@ -565,6 +576,17 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('added');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [mcuOrderMode, setMcuOrderMode] = useState<McuOrderMode>(() => {
+    try {
+      const saved = localStorage.getItem('acervocine_mcu_order');
+      if (saved === 'chronological' || saved === 'release' || saved === 'default') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    return 'default';
+  });
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [scanModalOpen, setScanModalOpen] = useState(false);
@@ -1684,6 +1706,23 @@ export default function App() {
     }
   };
 
+  const handleToggleSeriesWatched = async (seriesKey: string, nextWatched: boolean) => {
+    const updatedList: MovieEntry[] = [];
+    for (const m of itemsRef.current) {
+      if (m.mediaType === 'series' && m.seriesKey === seriesKey && m.watched !== nextWatched) {
+        updatedList.push({
+          ...m,
+          watched: nextWatched,
+          playbackPositionSeconds: nextWatched ? 0 : m.playbackPositionSeconds,
+        });
+      }
+    }
+    if (updatedList.length === 0) return;
+    const updatedMap = new Map(updatedList.map((u) => [u.id, u]));
+    setItems((prev) => prev.map((m) => updatedMap.get(m.id) ?? m));
+    await saveMoviesBatch(updatedList);
+  };
+
   const handleConvertEpisodeToMovie = async (episode: MovieEntry) => {
     const updated: MovieEntry = {
       ...episode,
@@ -1870,6 +1909,7 @@ export default function App() {
     let movieCount = 0;
     let dcCount = 0;
     let marvelCount = 0;
+    let watched = 0;
     let unwatched = 0;
     let favorites = 0;
     let pending = 0;
@@ -1881,7 +1921,8 @@ export default function App() {
         movieCount++;
         if (m.franchise === 'dc') dcCount++;
         if (m.franchise === 'marvel') marvelCount++;
-        if (!m.watched) unwatched++;
+        if (m.watched) watched++;
+        else unwatched++;
         if (m.favorite) favorites++;
         if (isMissingCoverOrPending(m)) pending++;
       }
@@ -1890,6 +1931,7 @@ export default function App() {
     for (const sg of allSeriesGroups) {
       if (sg.franchise === 'dc') dcCount++;
       if (sg.franchise === 'marvel') marvelCount++;
+      if (sg.episodes.length > 0 && sg.watchedCount >= sg.episodes.length) watched++;
       if (sg.watchedCount < sg.episodes.length) unwatched++;
       if (sg.favorite) favorites++;
       if (isMissingCoverOrPending(sg)) pending++;
@@ -1900,6 +1942,7 @@ export default function App() {
       dc: dcCount,
       marvel: marvelCount,
       series: allSeriesGroups.length,
+      watched,
       unwatched,
       favorites,
       pending,
@@ -1918,6 +1961,7 @@ export default function App() {
       if (selectedGenre && !m.genres.includes(selectedGenre)) return false;
       if (navFilter === 'dc' && m.franchise !== 'dc') return false;
       if (navFilter === 'marvel' && m.franchise !== 'marvel') return false;
+      if (navFilter === 'watched' && !m.watched) return false;
       if (navFilter === 'unwatched' && m.watched) return false;
       if (navFilter === 'favorites' && !m.favorite) return false;
       if (navFilter === 'pending' && !isMissingCoverOrPending(m)) {
@@ -1977,6 +2021,9 @@ export default function App() {
     const groups = buildSeriesGroups(matchedEpisodes).filter((sg) => {
       if (navFilter === 'dc' && sg.franchise !== 'dc') return false;
       if (navFilter === 'marvel' && sg.franchise !== 'marvel') return false;
+      if (navFilter === 'watched' && (sg.episodes.length === 0 || sg.watchedCount < sg.episodes.length)) {
+        return false;
+      }
       if (navFilter === 'unwatched' && sg.watchedCount >= sg.episodes.length) return false;
       if (navFilter === 'favorites' && !sg.favorite) return false;
       if (navFilter === 'pending' && !isMissingCoverOrPending(sg)) {
@@ -2038,6 +2085,8 @@ export default function App() {
         return 'MCU (Marvel)';
       case 'series':
         return 'Séries de TV';
+      case 'watched':
+        return 'Já Assistidos';
       case 'unwatched':
         return 'Não Assistidos';
       case 'favorites':
@@ -2052,7 +2101,7 @@ export default function App() {
 
   const continueWatchingItems = useMemo(() => {
     if (searchTerm.trim() || selectedGenre || selectedDriveId) return [];
-    if (navFilter === 'favorites' || navFilter === 'pending') return [];
+    if (navFilter === 'watched' || navFilter === 'favorites' || navFilter === 'pending') return [];
 
     return items
       .filter((m) => {
@@ -2065,6 +2114,54 @@ export default function App() {
       .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))
       .slice(0, 12);
   }, [items, searchTerm, selectedGenre, selectedDriveId, navFilter]);
+
+  const isMcuView = navFilter === 'marvel' && !selectedDriveId && !selectedGenre;
+  const isMcuOrderedView = isMcuView && mcuOrderMode !== 'default';
+
+  const orderedMcuItems = useMemo(() => {
+    if (!isMcuView || mcuOrderMode === 'default') return [];
+    return buildOrderedMcuList(filteredMovies, filteredSeries, mcuOrderMode);
+  }, [isMcuView, mcuOrderMode, filteredMovies, filteredSeries]);
+
+  const nextMcuItemInfo = useMemo(() => {
+    for (let i = 0; i < orderedMcuItems.length; i++) {
+      const entry = orderedMcuItems[i];
+      if (entry.kind === 'movie') {
+        if (!entry.movie.watched) {
+          return { index: i + 1, title: entry.movie.title, target: entry.movie };
+        }
+      } else if (entry.series.watchedCount < entry.series.episodes.length) {
+        const sortedEps = [...entry.series.episodes].sort((a, b) => {
+          const sa = a.seasonNumber ?? 1;
+          const sb = b.seasonNumber ?? 1;
+          if (sa !== sb) return sa - sb;
+          return (a.episodeNumber ?? 9999) - (b.episodeNumber ?? 9999);
+        });
+        const nextEp =
+          sortedEps.find((ep) => !ep.watched) ?? sortedEps[0];
+        if (nextEp) {
+          return {
+            index: i + 1,
+            title: `${entry.series.title} · ${formatEpisodeCode(
+              nextEp.seasonNumber,
+              nextEp.episodeNumber
+            )}`,
+            target: nextEp,
+          };
+        }
+      }
+    }
+    return null;
+  }, [orderedMcuItems]);
+
+  const handleChangeMcuOrder = useCallback((mode: McuOrderMode) => {
+    setMcuOrderMode(mode);
+    try {
+      localStorage.setItem('acervocine_mcu_order', mode);
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
 
   const totalVisibleCount = filteredMovies.length + filteredSeries.length;
   const hasSavedRealDrive = drives.some((d) => d.kind !== 'sample-list');
@@ -2209,6 +2306,7 @@ export default function App() {
             <div className="px-3 mb-2 text-xs font-medium text-slate-500">Filtros</div>
             {(
               [
+                { id: 'watched', label: 'Já Assistidos', count: counts.watched },
                 { id: 'unwatched', label: 'Não Assistidos', count: counts.unwatched },
                 { id: 'favorites', label: 'Favoritos', count: counts.favorites },
                 { id: 'pending', label: 'Sem Capa / Pendentes', count: counts.pending },
@@ -2693,6 +2791,8 @@ export default function App() {
                 <Shield className="h-10 w-10 text-slate-600 mx-auto" />
               ) : navFilter === 'marvel' ? (
                 <Zap className="h-10 w-10 text-slate-600 mx-auto" />
+              ) : navFilter === 'watched' ? (
+                <Eye className="h-10 w-10 text-slate-600 mx-auto" />
               ) : (
                 <Film className="h-10 w-10 text-slate-600 mx-auto" />
               )}
@@ -2703,14 +2803,18 @@ export default function App() {
                     ? 'Nenhum título do DCU encontrado'
                     : navFilter === 'marvel' && counts.marvel === 0
                       ? 'Nenhum título do MCU encontrado'
-                      : 'Nenhum resultado encontrado neste filtro'}
+                      : navFilter === 'watched' && counts.watched === 0
+                        ? 'Nenhum filme ou série marcado como assistido'
+                        : 'Nenhum resultado encontrado neste filtro'}
               </h2>
               <p className="text-sm text-slate-400 max-w-md mx-auto">
                 {navFilter === 'series' && counts.series === 0
                   ? 'Arquivos com padrões como S01E01, 1x02 ou dentro de pastas "Temporada" são classificados automaticamente aqui. Você também pode mover qualquer vídeo em Filmes para Séries.'
                   : navFilter === 'dc' || navFilter === 'marvel'
                     ? 'Filmes, séries e especiais oficiais do universo compartilhado (DCU ou MCU) aparecem automaticamente aqui. Você também pode definir a divisão manualmente nos detalhes de qualquer título.'
-                    : 'Tente limpar a busca ou selecionar outra categoria no menu lateral.'}
+                    : navFilter === 'watched' && counts.watched === 0
+                      ? 'Quando você terminar de assistir a um vídeo ou clicar no botão de visto nos filmes e séries, eles aparecerão organizados aqui.'
+                      : 'Tente limpar a busca ou selecionar outra categoria no menu lateral.'}
               </p>
               <button
                 type="button"
@@ -2727,6 +2831,69 @@ export default function App() {
             </div>
           ) : (
             <>
+              {/* MCU ORDER MODE BAR */}
+              {isMcuView && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#11141B] border border-white/[0.08] px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-slate-400 mr-1">
+                      Ordem para assistir no MCU:
+                    </span>
+                    <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeMcuOrder('chronological')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          mcuOrderMode === 'chronological'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <Clock className="h-3.5 w-3.5" />
+                        Ordem Cronológica
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeMcuOrder('release')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          mcuOrderMode === 'release'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <Calendar className="h-3.5 w-3.5" />
+                        Ordem de Lançamento
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeMcuOrder('default')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          mcuOrderMode === 'default'
+                            ? 'bg-[#232836] text-white'
+                            : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <LayoutGrid className="h-3.5 w-3.5" />
+                        Separado (Padrão)
+                      </button>
+                    </div>
+                  </div>
+
+                  {isMcuOrderedView && nextMcuItemInfo && (
+                    <button
+                      type="button"
+                      onClick={() => handlePlayMedia(nextMcuItemInfo.target)}
+                      className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-medium text-amber-200 transition-colors max-w-full"
+                    >
+                      <Play className="h-3.5 w-3.5 text-amber-400 fill-current shrink-0" />
+                      <span className="truncate">
+                        Próximo (#{String(nextMcuItemInfo.index).padStart(2, '0')}):{' '}
+                        <strong className="font-semibold text-white">{nextMcuItemInfo.title}</strong>
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* CONTINUE WATCHING SECTION */}
               {continueWatchingItems.length > 0 && (
                 <section className="space-y-4">
@@ -2833,6 +3000,398 @@ export default function App() {
                 </section>
               )}
 
+              {/* UNIFIED MCU ORDERED VIEW (CHRONOLOGICAL OR RELEASE) */}
+              {isMcuOrderedView ? (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between border-b border-white/[0.07] pb-2.5">
+                    <h2 className="font-display text-base font-semibold text-white">
+                      {mcuOrderMode === 'chronological'
+                        ? 'MCU em Ordem Cronológica'
+                        : 'MCU em Ordem de Lançamento'}
+                    </h2>
+                    <span className="font-mono text-xs tabular-nums text-slate-500">
+                      {orderedMcuItems.length}{' '}
+                      {orderedMcuItems.length === 1 ? 'título' : 'títulos'}
+                    </span>
+                  </div>
+
+                  {viewMode === 'grid' ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
+                      {orderedMcuItems.map((entry, idx) => {
+                        const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
+                        if (entry.kind === 'series') {
+                          const { series, order } = entry;
+                          const allWatched =
+                            series.episodes.length > 0 &&
+                            series.watchedCount >= series.episodes.length;
+                          const inProgressEp = series.episodes
+                            .filter((ep) => (ep.playbackPositionSeconds ?? 0) >= 2 && !ep.watched)
+                            .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))[0];
+                          const seriesPct = inProgressEp
+                            ? getPlaybackProgressPct(
+                                inProgressEp.playbackPositionSeconds,
+                                inProgressEp.playbackDurationSeconds
+                              )
+                            : 0;
+
+                          return (
+                            <article key={`mcu-${series.seriesKey}`} className="group flex flex-col">
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedSeriesKey(series.seriesKey)}
+                                  className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                                >
+                                  <PosterArtwork
+                                    posterUrl={series.posterUrl}
+                                    title={series.title}
+                                    year={series.year}
+                                    extension="SÉRIE"
+                                    status={series.catalogStatus}
+                                    className="aspect-[2/3] w-full rounded-lg"
+                                  />
+                                  {seriesPct > 0 && (
+                                    <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
+                                      <div
+                                        className="h-full bg-amber-400"
+                                        style={{ width: `${seriesPct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </button>
+
+                                <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                                  <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleToggleSeriesWatched(
+                                          series.seriesKey,
+                                          !allWatched
+                                        );
+                                      }}
+                                      title={
+                                        allWatched
+                                          ? 'Marcar série como não assistida'
+                                          : 'Marcar todos os episódios como assistidos'
+                                      }
+                                      className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                        allWatched
+                                          ? 'bg-emerald-500 text-slate-950'
+                                          : 'bg-black/60 text-white hover:bg-black/80'
+                                      }`}
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleUpdateSeriesFields(series.seriesKey, {
+                                          favorite: !series.favorite,
+                                        });
+                                      }}
+                                      title={
+                                        series.favorite ? 'Remover dos favoritos' : 'Favoritar série'
+                                      }
+                                      className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                        series.favorite
+                                          ? 'bg-amber-500 text-slate-950'
+                                          : 'bg-black/60 text-white hover:bg-black/80'
+                                      }`}
+                                    >
+                                      <Heart
+                                        className={`h-3.5 w-3.5 ${
+                                          series.favorite ? 'fill-current' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                  <div className="pointer-events-auto">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (inProgressEp) handlePlayMedia(inProgressEp);
+                                        else setSelectedSeriesKey(series.seriesKey);
+                                      }}
+                                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                    >
+                                      {inProgressEp ? (
+                                        <>
+                                          <Play className="h-3 w-3 fill-current" />
+                                          Continuar{' '}
+                                          {formatEpisodeCode(
+                                            inProgressEp.seasonNumber,
+                                            inProgressEp.episodeNumber
+                                          )}
+                                        </>
+                                      ) : (
+                                        <>
+                                          <List className="h-3.5 w-3.5" />
+                                          Ver Episódios
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSeriesKey(series.seriesKey)}
+                                className="mt-2.5 w-full text-left focus-visible:outline-none"
+                              >
+                                <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
+                                  <span>
+                                    <span className="font-mono text-amber-400 mr-1.5">
+                                      {seqLabel}
+                                    </span>
+                                    {series.title}
+                                  </span>
+                                  {allWatched && (
+                                    <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                  )}
+                                </h3>
+                                <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
+                                  {mcuOrderMode === 'chronological'
+                                    ? `${order.timelinePeriod} · Série (${series.episodes.length} ep.)`
+                                    : `${series.year ?? order.timelinePeriod} · Série (${series.episodes.length} ep.)`}
+                                </div>
+                              </button>
+                            </article>
+                          );
+                        }
+
+                        const { movie, order } = entry;
+                        const moviePct = getPlaybackProgressPct(
+                          movie.playbackPositionSeconds,
+                          movie.playbackDurationSeconds
+                        );
+
+                        return (
+                          <article key={`mcu-${movie.id}`} className="group flex flex-col">
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedMovieId(movie.id)}
+                                className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                              >
+                                <PosterArtwork
+                                  posterUrl={movie.posterUrl}
+                                  title={movie.title}
+                                  year={movie.year}
+                                  extension={movie.extension}
+                                  status={movie.catalogStatus}
+                                  className="aspect-[2/3] w-full rounded-lg"
+                                />
+                                {moviePct > 0 && (
+                                  <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
+                                    <div
+                                      className="h-full bg-amber-400"
+                                      style={{ width: `${moviePct}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </button>
+
+                              <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                                <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleUpdateEntry({ ...movie, watched: !movie.watched });
+                                    }}
+                                    title={
+                                      movie.watched
+                                        ? 'Marcar como não assistido'
+                                        : 'Marcar como assistido'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      movie.watched
+                                        ? 'bg-emerald-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleUpdateEntry({ ...movie, favorite: !movie.favorite });
+                                    }}
+                                    title={
+                                      movie.favorite
+                                        ? 'Remover dos favoritos'
+                                        : 'Adicionar aos favoritos'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      movie.favorite
+                                        ? 'bg-amber-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Heart
+                                      className={`h-3.5 w-3.5 ${
+                                        movie.favorite ? 'fill-current' : ''
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                                <div className="pointer-events-auto flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handlePlayMedia(movie);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                  >
+                                    <Play className="h-3 w-3 fill-current" />
+                                    {movie.playbackPositionSeconds &&
+                                    movie.playbackPositionSeconds >= 2
+                                      ? `Continuar (${formatPlaybackTime(
+                                          movie.playbackPositionSeconds
+                                        )})`
+                                      : 'Assistir'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setSelectedMovieId(movie.id)}
+                              className="mt-2.5 w-full text-left focus-visible:outline-none"
+                            >
+                              <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
+                                <span>
+                                  <span className="font-mono text-amber-400 mr-1.5">
+                                    {seqLabel}
+                                  </span>
+                                  {movie.title}
+                                </span>
+                                {movie.watched && (
+                                  <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                )}
+                              </h3>
+                              <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
+                                {mcuOrderMode === 'chronological'
+                                  ? `${order.timelinePeriod} · ${order.phaseLabel}`
+                                  : `${movie.year ?? order.timelinePeriod} · ${order.phaseLabel}`}
+                              </div>
+                            </button>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-white/[0.08] bg-[#11141B] overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-white/[0.08] text-xs font-medium text-slate-400">
+                            <th className="py-3 px-4 w-14">Ordem</th>
+                            <th className="py-3 px-4">Título</th>
+                            <th className="py-3 px-3">Tipo</th>
+                            <th className="py-3 px-3">
+                              {mcuOrderMode === 'chronological' ? 'Linha do Tempo' : 'Lançamento'}
+                            </th>
+                            <th className="py-3 px-3">Fase</th>
+                            <th className="py-3 px-4 text-right">Ações</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.06] text-sm">
+                          {orderedMcuItems.map((entry, idx) => {
+                            const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
+                            const isSeries = entry.kind === 'series';
+                            const title = isSeries ? entry.series.title : entry.movie.title;
+                            const posterUrl = isSeries
+                              ? entry.series.posterUrl
+                              : entry.movie.posterUrl;
+                            const year = isSeries ? entry.series.year : entry.movie.year;
+                            const watched = isSeries
+                              ? entry.series.episodes.length > 0 &&
+                                entry.series.watchedCount >= entry.series.episodes.length
+                              : entry.movie.watched;
+
+                            return (
+                              <tr
+                                key={isSeries ? entry.series.seriesKey : entry.movie.id}
+                                onClick={() => {
+                                  if (isSeries) setSelectedSeriesKey(entry.series.seriesKey);
+                                  else setSelectedMovieId(entry.movie.id);
+                                }}
+                                className="hover:bg-white/[0.03] cursor-pointer transition-colors"
+                              >
+                                <td className="py-2.5 px-4 font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                                  {seqLabel}
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <div className="flex items-center gap-3 min-w-[220px]">
+                                    <PosterArtwork
+                                      posterUrl={posterUrl}
+                                      title={title}
+                                      year={year}
+                                      extension={isSeries ? 'SÉRIE' : entry.movie.extension}
+                                      className="w-9 aspect-[2/3] rounded shrink-0"
+                                    />
+                                    <div className="flex items-center gap-1.5 font-medium text-slate-100">
+                                      <span>{title}</span>
+                                      {watched && (
+                                        <Eye className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 text-xs text-slate-300">
+                                  {isSeries
+                                    ? `Série (${entry.series.episodes.length} ep.)`
+                                    : 'Filme'}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-xs tabular-nums text-slate-300">
+                                  {mcuOrderMode === 'chronological'
+                                    ? entry.order.timelinePeriod
+                                    : year ?? entry.order.timelinePeriod}
+                                </td>
+                                <td className="py-2.5 px-3 text-xs text-slate-400">
+                                  {entry.order.phaseLabel}
+                                </td>
+                                <td
+                                  className="py-2.5 px-4 text-right whitespace-nowrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {isSeries ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedSeriesKey(entry.series.seriesKey)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-amber-500 hover:text-slate-950 text-xs font-medium text-slate-200 transition-colors"
+                                    >
+                                      Episódios
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePlayMedia(entry.movie)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-amber-500 hover:text-slate-950 text-xs font-medium text-slate-200 transition-colors"
+                                    >
+                                      <Play className="h-3 w-3 fill-current" />
+                                      Assistir
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              ) : (
+                <>
               {/* SERIES SECTION */}
               {filteredSeries.length > 0 && (
                 <section className="space-y-4">
@@ -2908,6 +3467,30 @@ export default function App() {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      const allWatched =
+                                        series.episodes.length > 0 &&
+                                        series.watchedCount >= series.episodes.length;
+                                      void handleToggleSeriesWatched(series.seriesKey, !allWatched);
+                                    }}
+                                    title={
+                                      series.episodes.length > 0 &&
+                                      series.watchedCount >= series.episodes.length
+                                        ? 'Marcar série como não assistida'
+                                        : 'Marcar todos os episódios como assistidos'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      series.episodes.length > 0 &&
+                                      series.watchedCount >= series.episodes.length
+                                        ? 'bg-emerald-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
                                       handleUpdateSeriesFields(series.seriesKey, {
                                         favorite: !series.favorite,
                                       });
@@ -2966,15 +3549,21 @@ export default function App() {
                             onClick={() => setSelectedSeriesKey(series.seriesKey)}
                             className="mt-2.5 w-full text-left focus-visible:outline-none"
                           >
-                            <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors">
-                              {series.title}
+                            <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
+                              <span>{series.title}</span>
+                              {series.episodes.length > 0 &&
+                                series.watchedCount >= series.episodes.length && (
+                                  <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                )}
                             </h3>
                             <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
                               {[
                                 `${series.seasonNumbers.length} ${
                                   series.seasonNumbers.length === 1 ? 'temp.' : 'temps.'
                                 }`,
-                                `${series.episodes.length} ep.`,
+                                series.watchedCount > 0
+                                  ? `${series.watchedCount}/${series.episodes.length} vistos`
+                                  : `${series.episodes.length} ep.`,
                                 formatBytes(series.totalBytes),
                               ].join(' · ')}
                             </div>
@@ -3215,8 +3804,11 @@ export default function App() {
                               onClick={() => setSelectedMovieId(movie.id)}
                               className="mt-2.5 w-full text-left focus-visible:outline-none"
                             >
-                              <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors">
-                                {movie.title}
+                              <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
+                                <span>{movie.title}</span>
+                                {movie.watched && (
+                                  <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                )}
                               </h3>
                               <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
                                 {movie.playbackPositionSeconds &&
@@ -3339,6 +3931,8 @@ export default function App() {
                     </div>
                   )}
                 </section>
+              )}
+                </>
               )}
             </>
           )}

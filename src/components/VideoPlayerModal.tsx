@@ -783,12 +783,57 @@ export function VideoPlayerModal({
     }
   }, [pipWindow]);
 
+  const handleTogglePipMaximize = useCallback(() => {
+    if (!pipWindow) return;
+    if (!pipMaximized) {
+      pipPrevBoundsRef.current = {
+        x: pipWindow.screenX,
+        y: pipWindow.screenY,
+        w: pipWindow.outerWidth,
+        h: pipWindow.outerHeight,
+      };
+      const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+      const targetLeft = scr.availLeft ?? 0;
+      const targetTop = scr.availTop ?? 0;
+      const targetW = scr.availWidth || window.screen.width;
+      const targetH = scr.availHeight || window.screen.height;
+      try {
+        pipWindow.moveTo(targetLeft, targetTop);
+        pipWindow.resizeTo(targetW, targetH);
+      } catch {
+        // Ignore if browser limits resize/move
+      }
+      setPipMaximized(true);
+    } else {
+      const prev = pipPrevBoundsRef.current;
+      const fallbackW = Math.min(854, Math.max(480, Math.floor(window.screen.availWidth * 0.72)));
+      const fallbackH = Math.min(520, Math.max(320, Math.floor(window.screen.availHeight * 0.72)));
+      try {
+        if (prev && prev.w > 100 && prev.h > 100) {
+          pipWindow.moveTo(prev.x, prev.y);
+          pipWindow.resizeTo(prev.w, prev.h);
+        } else {
+          pipWindow.resizeTo(fallbackW, fallbackH);
+        }
+      } catch {
+        // Ignore
+      }
+      setPipMaximized(false);
+    }
+    scheduleHideControls();
+  }, [pipWindow, pipMaximized, scheduleHideControls]);
+
   const handleToggleFullscreen = useCallback(async () => {
+    if (pipWindow) {
+      handleTogglePipMaximize();
+      return;
+    }
+
     const stage = playerStageRef.current;
     if (!stage) return;
 
     const v = videoRef.current;
-    if ((v && document.pictureInPictureElement === v) || pipWindow) {
+    if (v && document.pictureInPictureElement === v) {
       await handleExitFloatingToFullscreen();
       return;
     }
@@ -804,7 +849,7 @@ export function VideoPlayerModal({
         setNeedsFullscreenTap(true);
       }
     }
-  }, [pipWindow, handleExitFloatingToFullscreen]);
+  }, [pipWindow, handleTogglePipMaximize, handleExitFloatingToFullscreen]);
 
   useEffect(() => {
     if (!pipContainer && pendingFullscreenRef.current) {
@@ -1493,10 +1538,26 @@ export function VideoPlayerModal({
                       void handleToggleFullscreen();
                     }}
                     className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
-                    aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-                    title={isFullscreen ? 'Sair da tela cheia (F)' : 'Tela cheia (F)'}
+                    aria-label={
+                      inPip
+                        ? pipMaximized
+                          ? 'Restaurar tamanho da janela'
+                          : 'Expandir janela flutuante'
+                        : isFullscreen
+                          ? 'Sair da tela cheia'
+                          : 'Tela cheia'
+                    }
+                    title={
+                      inPip
+                        ? pipMaximized
+                          ? 'Restaurar tamanho da janela (F)'
+                          : 'Expandir janela ao máximo (F)'
+                        : isFullscreen
+                          ? 'Sair da tela cheia (F)'
+                          : 'Tela cheia (F)'
+                    }
                   >
-                    {isFullscreen ? (
+                    {(inPip ? pipMaximized : isFullscreen) ? (
                       <Minimize className="h-4 w-4" />
                     ) : (
                       <Maximize className="h-4 w-4" />
@@ -1866,14 +1927,24 @@ export function VideoPlayerModal({
       {pipContainer &&
         createPortal(
           <div
-            className="w-full h-full flex flex-col bg-black overflow-hidden"
+            className="relative w-full h-full flex flex-col bg-black overflow-hidden"
             onClick={(e) => e.stopPropagation()}
             onPointerDownCapture={() => {
               primeAudioContext();
               void mbPlayerRef.current?.unlockAudio();
             }}
           >
-            <div className="px-3 py-1.5 bg-[#131720] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+            <div
+              className={`px-3 py-1.5 bg-[#131720]/95 backdrop-blur-sm border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0 transition-opacity duration-200 ${
+                pipMaximized
+                  ? `absolute top-0 inset-x-0 z-20 ${
+                      controlsVisible || !isPlaying
+                        ? 'opacity-100'
+                        : 'opacity-0 pointer-events-none'
+                    }`
+                  : ''
+              }`}
+            >
               <span className="font-display text-xs font-semibold text-white truncate">
                 {headerTitle}
               </span>
@@ -1909,14 +1980,20 @@ export function VideoPlayerModal({
                 )}
                 <button
                   type="button"
-                  onClick={() => {
-                    void handleExitFloatingToFullscreen();
-                  }}
+                  onClick={handleTogglePipMaximize}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.08] hover:bg-white/[0.16] text-[11px] font-medium text-white whitespace-nowrap transition-colors"
-                  title="Abrir o vídeo em tela cheia no navegador"
+                  title={
+                    pipMaximized
+                      ? 'Restaurar tamanho da janela flutuante'
+                      : 'Expandir janela flutuante ao máximo permitido pelo navegador'
+                  }
                 >
-                  <Maximize className="h-3 w-3 text-amber-400" />
-                  <span>Tela cheia</span>
+                  {pipMaximized ? (
+                    <Minimize className="h-3 w-3 text-amber-400" />
+                  ) : (
+                    <Maximize className="h-3 w-3 text-amber-400" />
+                  )}
+                  <span>{pipMaximized ? 'Restaurar' : 'Expandir'}</span>
                 </button>
                 <button
                   type="button"
