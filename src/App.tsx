@@ -2120,15 +2120,30 @@ export default function App() {
 
   const orderedMcuItems = useMemo(() => {
     if (!isMcuView || mcuOrderMode === 'default') return [];
-    return buildOrderedMcuList(filteredMovies, filteredSeries, mcuOrderMode);
-  }, [isMcuView, mcuOrderMode, filteredMovies, filteredSeries]);
+    return buildOrderedMcuList(filteredMovies, filteredSeries, mcuOrderMode, {
+      includeMissingGaps: true,
+      searchTerm,
+    });
+  }, [isMcuView, mcuOrderMode, filteredMovies, filteredSeries, searchTerm]);
+
+  const mcuStats = useMemo(() => {
+    let owned = 0;
+    let missing = 0;
+    for (const item of orderedMcuItems) {
+      if (item.kind === 'missing') missing++;
+      else owned++;
+    }
+    return { owned, missing };
+  }, [orderedMcuItems]);
 
   const nextMcuItemInfo = useMemo(() => {
     for (let i = 0; i < orderedMcuItems.length; i++) {
       const entry = orderedMcuItems[i];
+      if (entry.kind === 'missing') continue;
+      const displayNum = `#${String(i + 1).padStart(2, '0')}`;
       if (entry.kind === 'movie') {
         if (!entry.movie.watched) {
-          return { index: i + 1, title: entry.movie.title, target: entry.movie };
+          return { displayNum, title: entry.movie.title, target: entry.movie };
         }
       } else if (entry.series.watchedCount < entry.series.episodes.length) {
         const sortedEps = [...entry.series.episodes].sort((a, b) => {
@@ -2141,7 +2156,7 @@ export default function App() {
           sortedEps.find((ep) => !ep.watched) ?? sortedEps[0];
         if (nextEp) {
           return {
-            index: i + 1,
+            displayNum,
             title: `${entry.series.title} · ${formatEpisodeCode(
               nextEp.seasonNumber,
               nextEp.episodeNumber
@@ -2783,7 +2798,7 @@ export default function App() {
                 <div className="absolute inset-0 bg-gradient-to-t from-[#11141B] via-transparent to-transparent lg:bg-gradient-to-r lg:from-[#11141B]/70 lg:via-transparent lg:to-transparent" />
               </div>
             </div>
-          ) : totalVisibleCount === 0 ? (
+          ) : (isMcuOrderedView ? orderedMcuItems.length === 0 : totalVisibleCount === 0) ? (
             <div className="py-20 text-center space-y-3">
               {navFilter === 'series' ? (
                 <Tv className="h-10 w-10 text-slate-600 mx-auto" />
@@ -2886,7 +2901,7 @@ export default function App() {
                     >
                       <Play className="h-3.5 w-3.5 text-amber-400 fill-current shrink-0" />
                       <span className="truncate">
-                        Próximo (#{String(nextMcuItemInfo.index).padStart(2, '0')}):{' '}
+                        Próximo ({nextMcuItemInfo.displayNum}):{' '}
                         <strong className="font-semibold text-white">{nextMcuItemInfo.title}</strong>
                       </span>
                     </button>
@@ -3003,15 +3018,14 @@ export default function App() {
               {/* UNIFIED MCU ORDERED VIEW (CHRONOLOGICAL OR RELEASE) */}
               {isMcuOrderedView ? (
                 <section className="space-y-4">
-                  <div className="flex items-center justify-between border-b border-white/[0.07] pb-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
                     <h2 className="font-display text-base font-semibold text-white">
                       {mcuOrderMode === 'chronological'
                         ? 'MCU em Ordem Cronológica'
                         : 'MCU em Ordem de Lançamento'}
                     </h2>
-                    <span className="font-mono text-xs tabular-nums text-slate-500">
-                      {orderedMcuItems.length}{' '}
-                      {orderedMcuItems.length === 1 ? 'título' : 'títulos'}
+                    <span className="font-mono text-xs tabular-nums text-slate-400">
+                      {mcuStats.owned} no acervo · {mcuStats.missing} faltando
                     </span>
                   </div>
 
@@ -3019,6 +3033,60 @@ export default function App() {
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
                       {orderedMcuItems.map((entry, idx) => {
                         const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
+                        const releaseBadge = entry.order.releaseNumber
+                          ? `Lanç. #${String(entry.order.releaseNumber).padStart(2, '0')}`
+                          : null;
+
+                        if (entry.kind === 'missing') {
+                          const { rule, order } = entry;
+                          const isSeriesRule = rule.mediaType === 'series';
+                          return (
+                            <article
+                              key={`mcu-missing-${rule.id}`}
+                              className="flex flex-col opacity-70"
+                            >
+                              <div className="relative aspect-[2/3] w-full rounded-lg border border-dashed border-white/[0.16] bg-[#11141B] flex flex-col items-center justify-center p-4 text-center select-none">
+                                <span
+                                  className={`pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide uppercase ${
+                                    isSeriesRule
+                                      ? 'bg-sky-400/30 text-sky-200 border border-sky-400/30'
+                                      : 'bg-amber-400/25 text-amber-200 border border-amber-400/30'
+                                  }`}
+                                >
+                                  {isSeriesRule ? 'Série' : 'Filme'}
+                                </span>
+                                {isSeriesRule ? (
+                                  <Tv className="h-8 w-8 text-slate-600 mb-2.5" />
+                                ) : (
+                                  <Film className="h-8 w-8 text-slate-600 mb-2.5" />
+                                )}
+                                <span className="text-[11px] font-medium text-slate-400 leading-snug">
+                                  Não encontrado no HD
+                                </span>
+                                <span className="mt-1 font-mono text-[11px] text-slate-500">
+                                  {rule.year}
+                                </span>
+                              </div>
+
+                              <div className="mt-2.5 w-full text-left">
+                                <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-400">
+                                  <span className="font-mono text-amber-400/70 mr-1.5">
+                                    {seqLabel}
+                                  </span>
+                                  {rule.title}
+                                </h3>
+                                <div className="mt-0.5 text-xs text-slate-500 tabular-nums truncate">
+                                  {mcuOrderMode === 'chronological'
+                                    ? [order.timelinePeriod, releaseBadge, 'Faltando']
+                                        .filter(Boolean)
+                                        .join(' · ')
+                                    : `${rule.year} · ${order.phaseLabel} · Faltando`}
+                                </div>
+                              </div>
+                            </article>
+                          );
+                        }
+
                         if (entry.kind === 'series') {
                           const { series, order } = entry;
                           const allWatched =
@@ -3050,6 +3118,9 @@ export default function App() {
                                     status={series.catalogStatus}
                                     className="aspect-[2/3] w-full rounded-lg"
                                   />
+                                  <span className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-sky-400/95 text-slate-950 text-[10px] font-bold tracking-wide uppercase shadow">
+                                    Série
+                                  </span>
                                   {seriesPct > 0 && (
                                     <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
                                       <div
@@ -3156,8 +3227,14 @@ export default function App() {
                                 </h3>
                                 <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
                                   {mcuOrderMode === 'chronological'
-                                    ? `${order.timelinePeriod} · Série (${series.episodes.length} ep.)`
-                                    : `${series.year ?? order.timelinePeriod} · Série (${series.episodes.length} ep.)`}
+                                    ? [
+                                        order.timelinePeriod,
+                                        releaseBadge,
+                                        `${series.episodes.length} ep.`,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')
+                                    : `${series.year ?? order.timelinePeriod} · ${series.episodes.length} ep.`}
                                 </div>
                               </button>
                             </article>
@@ -3186,6 +3263,9 @@ export default function App() {
                                   status={movie.catalogStatus}
                                   className="aspect-[2/3] w-full rounded-lg"
                                 />
+                                <span className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-amber-400/95 text-slate-950 text-[10px] font-bold tracking-wide uppercase shadow">
+                                  Filme
+                                </span>
                                 {moviePct > 0 && (
                                   <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
                                     <div
@@ -3280,7 +3360,13 @@ export default function App() {
                               </h3>
                               <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
                                 {mcuOrderMode === 'chronological'
-                                  ? `${order.timelinePeriod} · ${order.phaseLabel}`
+                                  ? [
+                                      order.timelinePeriod,
+                                      releaseBadge,
+                                      order.phaseLabel,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')
                                   : `${movie.year ?? order.timelinePeriod} · ${order.phaseLabel}`}
                               </div>
                             </button>
@@ -3293,19 +3379,70 @@ export default function App() {
                       <table className="w-full text-left border-collapse">
                         <thead>
                           <tr className="border-b border-white/[0.08] text-xs font-medium text-slate-400">
-                            <th className="py-3 px-4 w-14">Ordem</th>
+                            <th className="py-3 px-4 w-20">
+                              {mcuOrderMode === 'chronological' ? 'Crono' : 'Ordem'}
+                            </th>
+                            <th className="py-3 px-3 w-20">Lanç.</th>
                             <th className="py-3 px-4">Título</th>
                             <th className="py-3 px-3">Tipo</th>
                             <th className="py-3 px-3">
-                              {mcuOrderMode === 'chronological' ? 'Linha do Tempo' : 'Lançamento'}
+                              {mcuOrderMode === 'chronological' ? 'Linha do Tempo' : 'Ano'}
                             </th>
                             <th className="py-3 px-3">Fase</th>
-                            <th className="py-3 px-4 text-right">Ações</th>
+                            <th className="py-3 px-4 text-right">Status / Ações</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/[0.06] text-sm">
                           {orderedMcuItems.map((entry, idx) => {
                             const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
+                            const releaseLabel = entry.order.releaseNumber
+                              ? `#${String(entry.order.releaseNumber).padStart(2, '0')}`
+                              : '—';
+
+                            if (entry.kind === 'missing') {
+                              const { rule, order } = entry;
+                              const isSeriesRule = rule.mediaType === 'series';
+                              return (
+                                <tr
+                                  key={`mcu-missing-${rule.id}`}
+                                  className="opacity-55 bg-white/[0.01]"
+                                >
+                                  <td className="py-2.5 px-4 font-mono text-xs text-slate-500 tabular-nums">
+                                    {seqLabel}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono text-xs text-amber-400/75 tabular-nums">
+                                    {releaseLabel}
+                                  </td>
+                                  <td className="py-2.5 px-4">
+                                    <div className="flex items-center gap-3 min-w-[220px]">
+                                      <div className="w-9 aspect-[2/3] rounded border border-dashed border-white/[0.18] bg-[#0B0D11] flex items-center justify-center shrink-0">
+                                        {isSeriesRule ? (
+                                          <Tv className="h-3.5 w-3.5 text-slate-600" />
+                                        ) : (
+                                          <Film className="h-3.5 w-3.5 text-slate-600" />
+                                        )}
+                                      </div>
+                                      <span className="font-medium text-slate-400">{rule.title}</span>
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-xs text-slate-500">
+                                    {isSeriesRule ? 'Série' : 'Filme'}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono text-xs tabular-nums text-slate-500">
+                                    {mcuOrderMode === 'chronological'
+                                      ? order.timelinePeriod
+                                      : rule.year}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-xs text-slate-500">
+                                    {order.phaseLabel}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right text-xs text-slate-500 whitespace-nowrap">
+                                    Não está no HD
+                                  </td>
+                                </tr>
+                              );
+                            }
+
                             const isSeries = entry.kind === 'series';
                             const title = isSeries ? entry.series.title : entry.movie.title;
                             const posterUrl = isSeries
@@ -3328,6 +3465,9 @@ export default function App() {
                               >
                                 <td className="py-2.5 px-4 font-mono text-xs font-semibold text-amber-400 tabular-nums">
                                   {seqLabel}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-xs text-slate-300 tabular-nums">
+                                  {releaseLabel}
                                 </td>
                                 <td className="py-2.5 px-4">
                                   <div className="flex items-center gap-3 min-w-[220px]">
