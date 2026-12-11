@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -151,12 +151,17 @@ export function VideoPlayerModal({
   const [activeSubId, setActiveSubId] = useState<string>('off');
   const [pipWindow, setPipWindow] = useState<Window | null>(null);
   const [pipContainer, setPipContainer] = useState<HTMLDivElement | null>(null);
+  const [pipStageSlot, setPipStageSlot] = useState<HTMLDivElement | null>(null);
   const [pipMaximized, setPipMaximized] = useState(false);
   const [isNativePip, setIsNativePip] = useState(false);
   const [resumedBannerTime, setResumedBannerTime] = useState<number | null>(null);
+  const [stageHost] = useState<HTMLDivElement | null>(() =>
+    typeof document !== 'undefined' ? document.createElement('div') : null
+  );
 
   const videoRef = useRef<VideoElementWithAudioTracks | null>(null);
   const playerStageRef = useRef<HTMLDivElement>(null);
+  const mainStageSlotRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subtitleInputRef = useRef<HTMLInputElement>(null);
   const subtitleUrlsRef = useRef<string[]>([]);
@@ -167,6 +172,7 @@ export function VideoPlayerModal({
   const engineMutedRef = useRef(engineMuted);
   const hideControlsTimerRef = useRef<number | null>(null);
   const savedResumeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
+  const pipTransferShouldPlayRef = useRef<boolean | null>(null);
   const pipPrevBoundsRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const pendingFullscreenRef = useRef(false);
   const clickTimerRef = useRef<number | null>(null);
@@ -248,8 +254,19 @@ export function VideoPlayerModal({
 
   const handleRequestClose = useCallback(() => {
     commitPlaybackProgress(true);
+    if (pipWindow) {
+      try {
+        pipWindow.close();
+      } catch {
+        // Ignore close errors
+      }
+      setPipStageSlot(null);
+      setPipContainer(null);
+      setPipWindow(null);
+      setPipMaximized(false);
+    }
     onClose();
-  }, [commitPlaybackProgress, onClose]);
+  }, [commitPlaybackProgress, pipWindow, onClose]);
 
   useEffect(() => {
     if (!movie) return;
@@ -406,7 +423,7 @@ export function VideoPlayerModal({
       }
       player.dispose();
     };
-  }, [useMediabunnyEngine, videoFile, objectUrl, playbackError, pipWindow]);
+  }, [useMediabunnyEngine, videoFile, objectUrl, playbackError]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -438,7 +455,40 @@ export function VideoPlayerModal({
       v.removeEventListener('enterpictureinpicture', onEnterPip);
       v.removeEventListener('leavepictureinpicture', onLeavePip);
     };
-  }, [objectUrl, pipWindow, playbackError]);
+  }, [objectUrl, playbackError]);
+
+  // Move live stageHost DOM node seamlessly between main modal and Document PiP without unmounting <video>
+  useLayoutEffect(() => {
+    if (!movie || !stageHost) return;
+    const targetSlot = pipStageSlot ?? mainStageSlotRef.current;
+    if (!targetSlot) return;
+    if (stageHost.parentElement === targetSlot) return;
+
+    const wasAlreadyMounted = Boolean(stageHost.parentElement);
+    const v = videoRef.current;
+    const shouldResumePlay = Boolean(
+      pipTransferShouldPlayRef.current ?? (v && !v.paused && !v.ended)
+    );
+    pipTransferShouldPlayRef.current = null;
+    const savedTime = v ? v.currentTime : 0;
+
+    stageHost.className = 'w-full flex-1 min-h-0 flex flex-col';
+    targetSlot.appendChild(stageHost);
+
+    if (wasAlreadyMounted && v) {
+      if (Number.isFinite(savedTime) && Math.abs(v.currentTime - savedTime) > 0.5) {
+        v.currentTime = savedTime;
+      }
+      if (shouldResumePlay && v.paused) {
+        void v.play().catch(async () => {
+          if (useMediabunnyEngine) {
+            v.muted = true;
+            await v.play().catch(() => {});
+          }
+        });
+      }
+    }
+  }, [movie, stageHost, pipStageSlot, pipContainer, useMediabunnyEngine]);
 
   // Close floating window if modal closes or video changes
   useEffect(() => {
@@ -448,6 +498,7 @@ export function VideoPlayerModal({
       } catch {
         // Ignore close errors
       }
+      setPipStageSlot(null);
       setPipContainer(null);
       setPipWindow(null);
     }
@@ -736,9 +787,11 @@ export function VideoPlayerModal({
       return;
     }
     if (pipWindow && v) {
+      const wasPlaying = !v.paused && !v.ended;
+      pipTransferShouldPlayRef.current = wasPlaying;
       savedResumeRef.current = {
         time: v.currentTime || 0,
-        shouldPlay: !v.paused && !v.ended,
+        shouldPlay: wasPlaying,
       };
       pendingFullscreenRef.current = true;
       try {
@@ -746,6 +799,7 @@ export function VideoPlayerModal({
       } catch {
         // Ignore
       }
+      setPipStageSlot(null);
       setPipContainer(null);
       setPipWindow(null);
       setPipMaximized(false);
@@ -814,15 +868,18 @@ export function VideoPlayerModal({
     if (!v) return;
 
     if (pipWindow) {
+      const wasPlaying = !v.paused && !v.ended;
+      pipTransferShouldPlayRef.current = wasPlaying;
       savedResumeRef.current = {
         time: v.currentTime || 0,
-        shouldPlay: !v.paused && !v.ended,
+        shouldPlay: wasPlaying,
       };
       try {
         pipWindow.close();
       } catch {
         // Ignore
       }
+      setPipStageSlot(null);
       setPipContainer(null);
       setPipWindow(null);
       setPipMaximized(false);
@@ -847,9 +904,11 @@ export function VideoPlayerModal({
     // use native Picture-in-Picture directly on Opera browsers.
     if (docPip && !isOpera && window.self === window.top) {
       try {
+        const wasPlaying = !v.paused && !v.ended;
+        pipTransferShouldPlayRef.current = wasPlaying;
         savedResumeRef.current = {
           time: v.currentTime || 0,
-          shouldPlay: !v.paused && !v.ended,
+          shouldPlay: wasPlaying,
         };
         const win = await docPip.requestWindow({
           width: Math.min(854, Math.max(480, Math.floor(window.screen.availWidth * 0.72))),
@@ -876,16 +935,29 @@ export function VideoPlayerModal({
 
         win.addEventListener('pagehide', () => {
           const pipVideo = videoRef.current;
-          if (pipVideo && pipVideo.currentTime > 0) {
-            savedResumeRef.current = {
-              time: pipVideo.currentTime,
-              shouldPlay: !pipVideo.paused && !pipVideo.ended,
-            };
+          if (pipVideo) {
+            const playingNow = !pipVideo.paused && !pipVideo.ended;
+            if (pipTransferShouldPlayRef.current === null) {
+              pipTransferShouldPlayRef.current = playingNow;
+            }
+            if (pipVideo.currentTime > 0) {
+              savedResumeRef.current = {
+                time: pipVideo.currentTime,
+                shouldPlay: playingNow,
+              };
+            }
           }
+          setPipStageSlot(null);
           setPipContainer(null);
           setPipWindow(null);
           setPipMaximized(false);
         });
+
+        try {
+          win.focus();
+        } catch {
+          // Ignore focus errors
+        }
 
         setPipMaximized(false);
         setPipContainer(container);
@@ -893,6 +965,7 @@ export function VideoPlayerModal({
         return;
       } catch {
         savedResumeRef.current = null;
+        pipTransferShouldPlayRef.current = null;
         // Fall through to native video Picture-in-Picture
       }
     }
@@ -1466,298 +1539,312 @@ export function VideoPlayerModal({
   );
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-2 sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      onClick={handleRequestClose}
-    >
+    <>
       <div
-        className="w-full max-w-5xl max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-        onPointerDownCapture={() => {
-          primeAudioContext();
-          void mbPlayerRef.current?.unlockAudio();
-        }}
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes('Files')) {
-            e.preventDefault();
-          }
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          const droppedSubs = Array.from(e.dataTransfer.files).filter((f) =>
-            isSubtitleFileName(f.name)
-          );
-          if (droppedSubs.length > 0) {
-            void appendSubtitleFiles(droppedSubs, true);
-          }
-        }}
+        className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-2 sm:p-4"
+        role="dialog"
+        aria-modal="true"
+        onClick={handleRequestClose}
       >
-        <div className="flex items-center justify-between px-3.5 py-2.5 sm:px-5 sm:py-3 border-b border-white/[0.08] gap-3 shrink-0">
-          <div className="min-w-0">
-            <h3 className="font-display text-sm sm:text-base font-semibold text-white leading-snug truncate">
-              {headerTitle}
-            </h3>
-            <p className="font-mono text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">
-              {fullDisplayPath}
-            </p>
+        <div
+          className="w-full max-w-5xl max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+          onPointerDownCapture={() => {
+            primeAudioContext();
+            void mbPlayerRef.current?.unlockAudio();
+          }}
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes('Files')) {
+              e.preventDefault();
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const droppedSubs = Array.from(e.dataTransfer.files).filter((f) =>
+              isSubtitleFileName(f.name)
+            );
+            if (droppedSubs.length > 0) {
+              void appendSubtitleFiles(droppedSubs, true);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between px-3.5 py-2.5 sm:px-5 sm:py-3 border-b border-white/[0.08] gap-3 shrink-0">
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white leading-snug truncate">
+                {headerTitle}
+              </h3>
+              <p className="font-mono text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">
+                {fullDisplayPath}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyPath}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                title="Copiar caminho do arquivo"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                <span className="hidden sm:inline">{copied ? 'Caminho copiado' : 'Copiar caminho'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleRequestClose}
+                className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
+                aria-label="Fechar player"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyPath}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
-              title="Copiar caminho do arquivo"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{copied ? 'Caminho copiado' : 'Copiar caminho'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleRequestClose}
-              className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
-              aria-label="Fechar player"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
 
-        {/* Audio & Subtitle Control Bar */}
-        {objectUrl && !playbackError && (
-          <div className="px-3.5 py-2 sm:px-5 sm:py-2.5 bg-[#131720] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 max-h-[26dvh] overflow-y-auto">
-            <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 min-w-0">
-              {/* Audio Track Control */}
-              {mbTracks.length > 1 ? (
-                <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
-                  <select
-                    value={selectedMbTrackIndex}
-                    onChange={(e) => handleSelectMbAudioTrack(Number(e.target.value))}
-                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
+          {/* Audio & Subtitle Control Bar */}
+          {objectUrl && !playbackError && (
+            <div className="px-3.5 py-2 sm:px-5 sm:py-2.5 bg-[#131720] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 max-h-[26dvh] overflow-y-auto">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 min-w-0">
+                {/* Audio Track Control */}
+                {mbTracks.length > 1 ? (
+                  <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
+                    <select
+                      value={selectedMbTrackIndex}
+                      onChange={(e) => handleSelectMbAudioTrack(Number(e.target.value))}
+                      className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
+                    >
+                      {mbTracks.map((t) => (
+                        <option key={t.id} value={t.index} disabled={!t.canDecode}>
+                          {t.displayLabel}
+                          {!t.canDecode ? ' (sem suporte)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : audioTracks.length > 1 ? (
+                  <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
+                    <select
+                      value={Math.max(
+                        0,
+                        audioTracks.findIndex((t) => t.enabled)
+                      )}
+                      onChange={(e) => handleSelectNativeAudioTrack(Number(e.target.value))}
+                      className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
+                    >
+                      {audioTracks.map((t) => (
+                        <option key={t.index} value={t.index}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : activeMbTrack && useMediabunnyEngine ? (
+                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-300 whitespace-nowrap">
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <span className="truncate max-w-[190px] sm:max-w-none">
+                      Áudio: {activeMbTrack.displayLabel}
+                    </span>
+                  </div>
+                ) : isLikelyDualAudio && !mbSupportedContainer ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAudioFlagTip((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-slate-300 transition-colors whitespace-nowrap shrink-0"
                   >
-                    {mbTracks.map((t) => (
-                      <option key={t.id} value={t.index} disabled={!t.canDecode}>
-                        {t.displayLabel}
-                        {!t.canDecode ? ' (sem suporte)' : ''}
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400" />
+                    <span>
+                      {embeddedAudioTracks.length > 1
+                        ? `Dual Áudio (${embeddedAudioTracks
+                            .map((t) => formatTrackLanguage(t.language))
+                            .join(' / ')})`
+                        : 'Dual Áudio detectado'}
+                    </span>
+                    <Info className="h-3.5 w-3.5 text-slate-400" />
+                  </button>
+                ) : null}
+
+                {/* Subtitle Selector */}
+                <div className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
+                  <Subtitles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                  <span className="whitespace-nowrap hidden sm:inline">Legenda:</span>
+                  <select
+                    value={activeSubId}
+                    onChange={(e) => setActiveSubId(e.target.value)}
+                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[145px] sm:max-w-[230px]"
+                  >
+                    <option value="off">Sem legenda</option>
+                    {subtitles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
                       </option>
                     ))}
                   </select>
-                </label>
-              ) : audioTracks.length > 1 ? (
-                <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
-                  <select
-                    value={Math.max(
-                      0,
-                      audioTracks.findIndex((t) => t.enabled)
-                    )}
-                    onChange={(e) => handleSelectNativeAudioTrack(Number(e.target.value))}
-                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
-                  >
-                    {audioTracks.map((t) => (
-                      <option key={t.index} value={t.index}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : activeMbTrack && useMediabunnyEngine ? (
-                <div className="inline-flex items-center gap-1.5 text-xs text-slate-300 whitespace-nowrap">
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span className="truncate max-w-[190px] sm:max-w-none">
-                    Áudio: {activeMbTrack.displayLabel}
-                  </span>
                 </div>
-              ) : isLikelyDualAudio && !mbSupportedContainer ? (
+              </div>
+
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                {useMediabunnyEngine && mbStatus === 'suspended' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      primeAudioContext();
+                      void mbPlayerRef.current?.unlockAudio();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    Ativar som
+                  </button>
+                )}
+                {canUsePip && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleToggleFloatingWindow();
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isFloatingActive
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold'
+                        : 'bg-white/[0.07] hover:bg-white/[0.14] text-slate-100'
+                    }`}
+                    title="Abrir em janela separada para poder minimizar o navegador"
+                  >
+                    <PictureInPicture2 className="h-3.5 w-3.5 text-current" />
+                    <span>{isFloatingActive ? 'Trazer de volta' : 'Janela flutuante'}</span>
+                  </button>
+                )}
+                {isFloatingActive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleExitFloatingToFullscreen();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                    title="Abrir o vídeo em tela cheia no player"
+                  >
+                    <Maximize className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Tela cheia</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setShowAudioFlagTip((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-slate-300 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => subtitleInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                  <span>
-                    {embeddedAudioTracks.length > 1
-                      ? `Dual Áudio (${embeddedAudioTracks
-                          .map((t) => formatTrackLanguage(t.language))
-                          .join(' / ')})`
-                      : 'Dual Áudio detectado'}
-                  </span>
-                  <Info className="h-3.5 w-3.5 text-slate-400" />
+                  <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">Carregar Legenda (.srt / .vtt)</span>
+                  <span className="sm:hidden">Legenda (.srt)</span>
                 </button>
-              ) : null}
-
-              {/* Subtitle Selector */}
-              <div className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
-                <Subtitles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                <span className="whitespace-nowrap hidden sm:inline">Legenda:</span>
-                <select
-                  value={activeSubId}
-                  onChange={(e) => setActiveSubId(e.target.value)}
-                  className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[145px] sm:max-w-[230px]"
-                >
-                  <option value="off">Sem legenda</option>
-                  {subtitles.map((sub) => (
-                    <option key={sub.id} value={sub.id}>
-                      {sub.label}
-                    </option>
-                  ))}
-                </select>
+                <input
+                  ref={subtitleInputRef}
+                  type="file"
+                  accept=".srt,.vtt,.ass,.ssa"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files.length > 0) {
+                      void appendSubtitleFiles(Array.from(e.target.files), true);
+                      e.target.value = '';
+                    }
+                  }}
+                />
               </div>
             </div>
+          )}
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {useMediabunnyEngine && mbStatus === 'suspended' && (
+          {/* Inline decoder notice only if an unsupported codec error happens */}
+          {objectUrl && !playbackError && mbStatus === 'error' && mbErrorDetail && (
+            <div className="px-4 sm:px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200 shrink-0">
+              <span>{mbErrorDetail}</span>
+              {useMediabunnyEngine && (
                 <button
                   type="button"
-                  onClick={() => {
-                    primeAudioContext();
-                    void mbPlayerRef.current?.unlockAudio();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => setUseMediabunnyEngine(false)}
+                  className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white font-medium whitespace-nowrap shrink-0"
                 >
-                  <Volume2 className="h-3.5 w-3.5" />
-                  Ativar som
+                  Voltar ao áudio padrão
                 </button>
               )}
-              {canUsePip && (
+            </div>
+          )}
+
+          {/* Fallback Dual Audio Flag tip only for containers Mediabunny cannot parse */}
+          {objectUrl && !playbackError && showAudioFlagTip && !mbSupportedContainer && audioTracks.length <= 1 && (
+            <div className="px-4 sm:px-5 py-2.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100 shrink-0">
+              <p className="leading-relaxed">
+                Para este formato antigo, o navegador oculta faixas extras por padrão. Você pode habilitar{' '}
+                <code className="px-1.5 py-0.5 rounded bg-black/40 text-amber-300">
+                  chrome://flags/#enable-experimental-web-platform-features
+                </code>{' '}
+                ou carregar uma legenda <code>.srt</code> ao lado.
+              </p>
+              <button
+                type="button"
+                onClick={handleCopyFlagUrl}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0 transition-colors"
+              >
+                {copiedFlag ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {copiedFlag ? 'Link copiado' : 'Copiar link da opção'}
+              </button>
+            </div>
+          )}
+
+          {pipContainer ? (
+            <div className="flex-1 min-h-[200px] bg-black flex flex-col items-center justify-center px-6 py-10 text-center space-y-4">
+              <PictureInPicture2 className="h-10 w-10 text-amber-400" />
+              <div className="space-y-1.5 max-w-md">
+                <h4 className="font-display text-base font-semibold text-white">
+                  Reproduzindo em janela flutuante
+                </h4>
+                <p className="text-sm text-slate-400 leading-relaxed">
+                  Você já pode minimizar o navegador — o vídeo continua na janela separada com áudio e controles ativos.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
                     void handleToggleFloatingWindow();
                   }}
-                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    isFloatingActive
-                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold'
-                      : 'bg-white/[0.07] hover:bg-white/[0.14] text-slate-100'
-                  }`}
-                  title="Abrir em janela separada para poder minimizar o navegador"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
                 >
-                  <PictureInPicture2 className="h-3.5 w-3.5 text-current" />
-                  <span>{isFloatingActive ? 'Trazer de volta' : 'Janela flutuante'}</span>
+                  <PictureInPicture2 className="h-3.5 w-3.5" />
+                  Trazer vídeo de volta
                 </button>
-              )}
-              {isFloatingActive && (
                 <button
                   type="button"
                   onClick={() => {
                     void handleExitFloatingToFullscreen();
                   }}
-                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
-                  title="Abrir o vídeo em tela cheia no player"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white font-medium text-xs transition-colors"
                 >
                   <Maximize className="h-3.5 w-3.5 text-amber-400" />
-                  <span>Tela cheia</span>
+                  Tela cheia
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => subtitleInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Subtitles className="h-3.5 w-3.5 text-amber-400" />
-                <span className="hidden sm:inline">Carregar Legenda (.srt / .vtt)</span>
-                <span className="sm:hidden">Legenda (.srt)</span>
-              </button>
-              <input
-                ref={subtitleInputRef}
-                type="file"
-                accept=".srt,.vtt,.ass,.ssa"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files && e.target.files.length > 0) {
-                    void appendSubtitleFiles(Array.from(e.target.files), true);
-                    e.target.value = '';
-                  }
-                }}
-              />
+              </div>
             </div>
-          </div>
-        )}
-
-        {/* Inline decoder notice only if an unsupported codec error happens */}
-        {objectUrl && !playbackError && mbStatus === 'error' && mbErrorDetail && (
-          <div className="px-4 sm:px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200 shrink-0">
-            <span>{mbErrorDetail}</span>
-            {useMediabunnyEngine && (
-              <button
-                type="button"
-                onClick={() => setUseMediabunnyEngine(false)}
-                className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white font-medium whitespace-nowrap shrink-0"
-              >
-                Voltar ao áudio padrão
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Fallback Dual Audio Flag tip only for containers Mediabunny cannot parse */}
-        {objectUrl && !playbackError && showAudioFlagTip && !mbSupportedContainer && audioTracks.length <= 1 && (
-          <div className="px-4 sm:px-5 py-2.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100 shrink-0">
-            <p className="leading-relaxed">
-              Para este formato antigo, o navegador oculta faixas extras por padrão. Você pode habilitar{' '}
-              <code className="px-1.5 py-0.5 rounded bg-black/40 text-amber-300">
-                chrome://flags/#enable-experimental-web-platform-features
-              </code>{' '}
-              ou carregar uma legenda <code>.srt</code> ao lado.
-            </p>
-            <button
-              type="button"
-              onClick={handleCopyFlagUrl}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0 transition-colors"
-            >
-              {copiedFlag ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-              {copiedFlag ? 'Link copiado' : 'Copiar link da opção'}
-            </button>
-          </div>
-        )}
-
-        {pipContainer ? (
-          <div className="flex-1 min-h-[200px] bg-black flex flex-col items-center justify-center px-6 py-10 text-center space-y-4">
-            <PictureInPicture2 className="h-10 w-10 text-amber-400" />
-            <div className="space-y-1.5 max-w-md">
-              <h4 className="font-display text-base font-semibold text-white">
-                Reproduzindo em janela flutuante
-              </h4>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                Você já pode minimizar o navegador — o vídeo continua na janela separada com áudio e controles ativos.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  void handleToggleFloatingWindow();
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
-              >
-                <PictureInPicture2 className="h-3.5 w-3.5" />
-                Trazer vídeo de volta
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void handleExitFloatingToFullscreen();
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white font-medium text-xs transition-colors"
-              >
-                <Maximize className="h-3.5 w-3.5 text-amber-400" />
-                Tela cheia
-              </button>
-            </div>
-          </div>
-        ) : (
-          renderVideoStage(false)
-        )}
+          ) : (
+            <div
+              ref={mainStageSlotRef}
+              className="flex-1 min-h-[180px] w-full flex flex-col bg-black overflow-hidden"
+            />
+          )}
+        </div>
       </div>
+
+      {stageHost && createPortal(renderVideoStage(Boolean(pipWindow)), stageHost)}
 
       {pipContainer &&
         createPortal(
-          <div className="w-full h-full flex flex-col bg-black overflow-hidden">
+          <div
+            className="w-full h-full flex flex-col bg-black overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDownCapture={() => {
+              primeAudioContext();
+              void mbPlayerRef.current?.unlockAudio();
+            }}
+          >
             <div className="px-3 py-1.5 bg-[#131720] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
               <span className="font-display text-xs font-semibold text-white truncate">
                 {headerTitle}
@@ -1818,10 +1905,13 @@ export function VideoPlayerModal({
                 </button>
               </div>
             </div>
-            {renderVideoStage(true)}
+            <div
+              ref={setPipStageSlot}
+              className="flex-1 min-h-0 w-full flex flex-col bg-black overflow-hidden"
+            />
           </div>,
           pipContainer
         )}
-    </div>
+    </>
   );
 }
