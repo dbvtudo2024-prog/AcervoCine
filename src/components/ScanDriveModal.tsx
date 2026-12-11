@@ -38,12 +38,12 @@ export function ScanDriveModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-xl bg-[#13161D] border border-white/[0.1] shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl max-h-[92dvh] flex flex-col rounded-xl bg-[#13161D] border border-white/[0.1] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-white/[0.08] shrink-0">
           <div>
-            <h2 id="scan-modal-title" className="font-display text-lg font-semibold text-white">
+            <h2 id="scan-modal-title" className="font-display text-base sm:text-lg font-semibold text-white">
               Escanear HDs e Pastas do PC
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
@@ -53,14 +53,14 @@ export function ScanDriveModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
             aria-label="Fechar janela de escaneamento"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-4 sm:p-6 space-y-5 overflow-y-auto">
           {/* Drag & Drop Zone */}
           <div
             onDragOver={(e) => {

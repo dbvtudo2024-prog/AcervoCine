@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   Check,
@@ -9,6 +10,7 @@ import {
   Maximize,
   Minimize,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   RotateCw,
@@ -129,6 +131,10 @@ export function VideoPlayerModal({
 
   const [subtitles, setSubtitles] = useState<LoadedSubtitleTrack[]>([]);
   const [activeSubId, setActiveSubId] = useState<string>('off');
+  const [pipWindow, setPipWindow] = useState<Window | null>(null);
+  const [pipContainer, setPipContainer] = useState<HTMLDivElement | null>(null);
+  const [pipMaximized, setPipMaximized] = useState(false);
+  const [isNativePip, setIsNativePip] = useState(false);
 
   const videoRef = useRef<VideoElementWithAudioTracks | null>(null);
   const playerStageRef = useRef<HTMLDivElement>(null);
@@ -141,6 +147,10 @@ export function VideoPlayerModal({
   const engineVolumeRef = useRef(engineVolume);
   const engineMutedRef = useRef(engineMuted);
   const hideControlsTimerRef = useRef<number | null>(null);
+  const savedResumeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
+  const pipPrevBoundsRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const pendingFullscreenRef = useRef(false);
+  const clickTimerRef = useRef<number | null>(null);
 
   engineVolumeRef.current = engineVolume;
   engineMutedRef.current = engineMuted;
@@ -162,6 +172,9 @@ export function VideoPlayerModal({
     return () => {
       if (hideControlsTimerRef.current !== null) {
         window.clearTimeout(hideControlsTimerRef.current);
+      }
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
       }
     };
   }, []);
@@ -281,6 +294,15 @@ export function VideoPlayerModal({
           setMbStatus(status);
           setMbErrorDetail(detail ?? '');
         },
+        onVolumeChange: (vol, muted) => {
+          setEngineVolume(vol);
+          setEngineMuted(muted);
+          try {
+            localStorage.setItem(VOLUME_STORAGE_KEY, String(vol));
+          } catch {
+            // Ignore storage failures
+          }
+        },
       }
     );
     mbPlayerRef.current = player;
@@ -296,15 +318,60 @@ export function VideoPlayerModal({
       }
       player.dispose();
     };
-  }, [useMediabunnyEngine, videoFile, objectUrl, playbackError]);
+  }, [useMediabunnyEngine, videoFile, objectUrl, playbackError, pipWindow]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const pipFs = pipWindow?.document?.fullscreenElement;
+      setIsFullscreen(Boolean(document.fullscreenElement || pipFs));
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
-  }, []);
+    pipWindow?.document?.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      pipWindow?.document?.removeEventListener('fullscreenchange', onFullscreenChange);
+    };
+  }, [pipWindow]);
+
+  // Track native Picture-in-Picture state on the <video> element
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onEnterPip = () => setIsNativePip(true);
+    const onLeavePip = () => setIsNativePip(false);
+    v.addEventListener('enterpictureinpicture', onEnterPip);
+    v.addEventListener('leavepictureinpicture', onLeavePip);
+    setIsNativePip(document.pictureInPictureElement === v);
+    return () => {
+      v.removeEventListener('enterpictureinpicture', onEnterPip);
+      v.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  }, [objectUrl, pipWindow, playbackError]);
+
+  // Close floating window if modal closes or video changes
+  useEffect(() => {
+    if (!movie && pipWindow) {
+      try {
+        pipWindow.close();
+      } catch {
+        // Ignore close errors
+      }
+      setPipContainer(null);
+      setPipWindow(null);
+    }
+  }, [movie, pipWindow]);
+
+  useEffect(() => {
+    return () => {
+      if (pipWindow) {
+        try {
+          pipWindow.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    };
+  }, [pipWindow]);
 
   const appendSubtitleFiles = useCallback(async (files: File[], autoSelectFirst = false) => {
     if (files.length === 0) return;
@@ -348,7 +415,7 @@ export function VideoPlayerModal({
     };
   }, [movie?.id, initialSubtitles, appendSubtitleFiles, revokeAllSubtitles]);
 
-  // Sync HTML5 video textTracks whenever activeSubId or subtitles list changes
+  // Sync HTML5 video textTracks whenever activeSubId, subtitles list, or PiP window changes
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
@@ -359,7 +426,7 @@ export function VideoPlayerModal({
     for (let i = 0; i < textTracks.length; i++) {
       textTracks[i].mode = i === activeIndex ? 'showing' : 'disabled';
     }
-  }, [activeSubId, subtitles, objectUrl]);
+  }, [activeSubId, subtitles, objectUrl, pipWindow]);
 
   const syncAudioTracks = useCallback(() => {
     const videoEl = videoRef.current;
@@ -506,15 +573,243 @@ export function VideoPlayerModal({
     [scheduleHideControls]
   );
 
-  const handleToggleFullscreen = useCallback(() => {
+  const handleToggleFullscreen = useCallback(async () => {
     const stage = playerStageRef.current;
     if (!stage) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    } else {
-      void stage.requestFullscreen().catch(() => {});
+
+    const v = videoRef.current;
+    if (v && document.pictureInPictureElement === v) {
+      await document.exitPictureInPicture().catch(() => {});
+      await stage.requestFullscreen().catch(() => {});
+      return;
     }
-  }, []);
+
+    if (pipWindow) {
+      const pipDoc = pipWindow.document;
+      if (pipDoc.fullscreenElement) {
+        await pipDoc.exitFullscreen().catch(() => {});
+        return;
+      }
+      try {
+        await stage.requestFullscreen();
+        return;
+      } catch {
+        // Chromium blocks element.requestFullscreen() inside Document PiP; expand/restore PiP window bounds instead
+        if (!pipMaximized) {
+          pipPrevBoundsRef.current = {
+            x: pipWindow.screenX,
+            y: pipWindow.screenY,
+            w: pipWindow.outerWidth,
+            h: pipWindow.outerHeight,
+          };
+          const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+          try {
+            pipWindow.moveTo(scr.availLeft ?? 0, scr.availTop ?? 0);
+            pipWindow.resizeTo(scr.availWidth, scr.availHeight);
+            setPipMaximized(true);
+          } catch {
+            // Ignore resize restrictions
+          }
+        } else {
+          const prev = pipPrevBoundsRef.current;
+          try {
+            if (prev) {
+              pipWindow.moveTo(prev.x, prev.y);
+              pipWindow.resizeTo(prev.w, prev.h);
+            } else {
+              pipWindow.resizeTo(854, 520);
+            }
+          } catch {
+            // Ignore resize restrictions
+          }
+          setPipMaximized(false);
+        }
+        return;
+      }
+    }
+
+    const targetDoc = stage.ownerDocument || document;
+    if (targetDoc.fullscreenElement) {
+      await targetDoc.exitFullscreen().catch(() => {});
+    } else {
+      await stage.requestFullscreen().catch(() => {});
+    }
+  }, [pipWindow, pipMaximized]);
+
+  const handleExitFloatingToFullscreen = useCallback(async () => {
+    const v = videoRef.current;
+    if (v && document.pictureInPictureElement === v) {
+      await document.exitPictureInPicture().catch(() => {});
+      await playerStageRef.current?.requestFullscreen().catch(() => {});
+      return;
+    }
+    if (pipWindow && v) {
+      savedResumeRef.current = {
+        time: v.currentTime || 0,
+        shouldPlay: !v.paused && !v.ended,
+      };
+      pendingFullscreenRef.current = true;
+      try {
+        pipWindow.close();
+      } catch {
+        // Ignore
+      }
+      setPipContainer(null);
+      setPipWindow(null);
+      setPipMaximized(false);
+      return;
+    }
+    await handleToggleFullscreen();
+  }, [pipWindow, handleToggleFullscreen]);
+
+  useEffect(() => {
+    if (!pipContainer && pendingFullscreenRef.current) {
+      pendingFullscreenRef.current = false;
+      window.focus();
+      const stage = playerStageRef.current;
+      if (stage) {
+        void stage.requestFullscreen().catch(() => {});
+      }
+    }
+  }, [pipContainer]);
+
+  const computedHeaderTitle = movie
+    ? movie.mediaType === 'series'
+      ? `${movie.title} · ${formatEpisodeCode(movie.seasonNumber, movie.episodeNumber)}${
+          movie.episodeTitle ? ` — ${movie.episodeTitle}` : ''
+        }`
+      : `${movie.title}${movie.year ? ` (${movie.year})` : ''}`
+    : 'Acervo Cine';
+
+  useEffect(() => {
+    if (!movie || !objectUrl || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return;
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: computedHeaderTitle,
+        artist: 'Acervo Cine',
+        artwork: movie.posterUrl ? [{ src: movie.posterUrl }] : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        primeAudioContext();
+        void videoRef.current?.play().catch(() => {});
+        void mbPlayerRef.current?.unlockAudio();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        videoRef.current?.pause();
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+        handleSeekBy(-(details.seekOffset ?? 10));
+      });
+      navigator.mediaSession.setActionHandler('seekforward', (details) => {
+        handleSeekBy(details.seekOffset ?? 10);
+      });
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number' && videoRef.current) {
+          videoRef.current.currentTime = details.seekTime;
+          setCurrentTime(details.seekTime);
+        }
+      });
+    } catch {
+      // Ignore MediaSession errors
+    }
+  }, [movie, objectUrl, computedHeaderTitle, handleSeekBy]);
+
+  const handleToggleFloatingWindow = useCallback(async () => {
+    primeAudioContext();
+    const v = videoRef.current;
+    if (!v) return;
+
+    if (pipWindow) {
+      savedResumeRef.current = {
+        time: v.currentTime || 0,
+        shouldPlay: !v.paused && !v.ended,
+      };
+      try {
+        pipWindow.close();
+      } catch {
+        // Ignore
+      }
+      setPipContainer(null);
+      setPipWindow(null);
+      setPipMaximized(false);
+      return;
+    }
+
+    if (document.pictureInPictureElement === v) {
+      await document.exitPictureInPicture().catch(() => {});
+      return;
+    }
+
+    const docPip = (
+      window as unknown as {
+        documentPictureInPicture?: {
+          requestWindow: (opts?: { width?: number; height?: number }) => Promise<Window>;
+        };
+      }
+    ).documentPictureInPicture;
+
+    if (docPip && window.self === window.top) {
+      try {
+        savedResumeRef.current = {
+          time: v.currentTime || 0,
+          shouldPlay: !v.paused && !v.ended,
+        };
+        const win = await docPip.requestWindow({
+          width: Math.min(854, Math.max(480, Math.floor(window.screen.availWidth * 0.72))),
+          height: Math.min(520, Math.max(320, Math.floor(window.screen.availHeight * 0.72))),
+        });
+
+        for (const node of Array.from(
+          document.head.querySelectorAll('style, link[rel="stylesheet"]')
+        )) {
+          const clone = node.cloneNode(true) as HTMLElement;
+          if (clone instanceof HTMLLinkElement && node instanceof HTMLLinkElement) {
+            clone.href = node.href;
+          }
+          win.document.head.appendChild(clone);
+        }
+        win.document.title = computedHeaderTitle;
+        win.document.documentElement.className = 'dark';
+        win.document.body.className =
+          'bg-[#0B0D11] text-white m-0 p-0 overflow-hidden select-none';
+
+        const container = win.document.createElement('div');
+        container.className = 'w-screen h-screen flex flex-col bg-black overflow-hidden';
+        win.document.body.appendChild(container);
+
+        win.addEventListener('pagehide', () => {
+          const pipVideo = videoRef.current;
+          if (pipVideo && pipVideo.currentTime > 0) {
+            savedResumeRef.current = {
+              time: pipVideo.currentTime,
+              shouldPlay: !pipVideo.paused && !pipVideo.ended,
+            };
+          }
+          setPipContainer(null);
+          setPipWindow(null);
+          setPipMaximized(false);
+        });
+
+        setPipMaximized(false);
+        setPipContainer(container);
+        setPipWindow(win);
+        return;
+      } catch {
+        savedResumeRef.current = null;
+        // Fall through to native video Picture-in-Picture
+      }
+    }
+
+    if (document.pictureInPictureEnabled && typeof v.requestPictureInPicture === 'function') {
+      try {
+        await v.requestPictureInPicture();
+      } catch {
+        // Ignore if PiP is blocked by browser
+      }
+    }
+  }, [pipWindow, computedHeaderTitle]);
 
   useEffect(() => {
     if (!movie || !useMediabunnyEngine || playbackError) return;
@@ -544,11 +839,16 @@ export function VideoPlayerModal({
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    pipWindow?.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      pipWindow?.removeEventListener('keydown', onKeyDown);
+    };
   }, [
     movie,
     useMediabunnyEngine,
     playbackError,
+    pipWindow,
     handleTogglePlayPause,
     handleSeekBy,
     handleToggleEngineMute,
@@ -593,16 +893,404 @@ export function VideoPlayerModal({
   };
 
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const isFloatingActive = Boolean(pipWindow || isNativePip);
+  const canUsePip =
+    typeof window !== 'undefined' &&
+    Boolean(
+      ('documentPictureInPicture' in window && window.self === window.top) ||
+        (typeof document !== 'undefined' && document.pictureInPictureEnabled)
+    );
+
+  const renderVideoStage = (inPip: boolean) => (
+    <div
+      ref={playerStageRef}
+      onMouseMove={() => {
+        if (useMediabunnyEngine) scheduleHideControls();
+      }}
+      onMouseLeave={() => {
+        if (useMediabunnyEngine && isPlaying) setControlsVisible(false);
+      }}
+      className={`relative bg-black flex items-center justify-center select-none overflow-hidden ${
+        isFullscreen ? 'w-screen h-screen' : 'flex-1 min-h-[180px] w-full'
+      }`}
+    >
+      {objectUrl && !playbackError ? (
+        <>
+          <video
+            key={objectUrl}
+            ref={videoRef}
+            src={objectUrl}
+            controls={!useMediabunnyEngine}
+            autoPlay
+            playsInline
+            preload="metadata"
+            onClick={
+              useMediabunnyEngine
+                ? (e) => {
+                    if (e.detail >= 2) {
+                      if (clickTimerRef.current !== null) {
+                        window.clearTimeout(clickTimerRef.current);
+                        clickTimerRef.current = null;
+                      }
+                      return;
+                    }
+                    if (clickTimerRef.current !== null) {
+                      window.clearTimeout(clickTimerRef.current);
+                    }
+                    clickTimerRef.current = window.setTimeout(() => {
+                      clickTimerRef.current = null;
+                      handleTogglePlayPause();
+                    }, 180);
+                  }
+                : undefined
+            }
+            onDoubleClick={
+              useMediabunnyEngine || inPip
+                ? () => {
+                    if (clickTimerRef.current !== null) {
+                      window.clearTimeout(clickTimerRef.current);
+                      clickTimerRef.current = null;
+                    }
+                    void handleToggleFullscreen();
+                  }
+                : undefined
+            }
+            onLoadedMetadata={(e) => {
+              if (!useMediabunnyEngine && e.currentTarget.muted) {
+                e.currentTarget.muted = false;
+              }
+              const resume = savedResumeRef.current;
+              if (resume) {
+                savedResumeRef.current = null;
+                if (resume.time > 0.25 && Number.isFinite(e.currentTarget.duration)) {
+                  e.currentTarget.currentTime = Math.min(
+                    resume.time,
+                    Math.max(0, e.currentTarget.duration - 0.1)
+                  );
+                }
+                if (resume.shouldPlay) {
+                  void e.currentTarget.play().catch(() => {});
+                } else {
+                  e.currentTarget.pause();
+                }
+              }
+              syncAudioTracks();
+              setDuration(e.currentTarget.duration || 0);
+            }}
+            onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
+            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
+            onPlay={() => {
+              setIsPlaying(true);
+              scheduleHideControls();
+            }}
+            onPause={() => {
+              setIsPlaying(false);
+              setControlsVisible(true);
+            }}
+            onError={() => {
+              const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
+              const audioCodecs = embeddedTracks
+                .filter((t) => t.kind === 'audio')
+                .map((t) => t.codecId.replace(/^A_/, ''))
+                .filter(Boolean);
+              const errCode = videoRef.current?.error?.code;
+              const hints: string[] = [];
+              if (videoCodec.includes('HEVC') || videoCodec.includes('H265')) {
+                hints.push('vídeo em HEVC/x265');
+              } else if (videoCodec) {
+                hints.push(`vídeo ${videoCodec.replace(/^V_/, '')}`);
+              }
+              if (audioCodecs.length > 0) {
+                hints.push(`áudio ${audioCodecs.join('/')}`);
+              }
+              const codecNote = hints.length > 0 ? ` (${hints.join(', ')})` : '';
+              setPlaybackErrorDetail(
+                `Este navegador não conseguiu reproduzir o formato ${movie.extension}${codecNote}${
+                  errCode ? ` [cód. ${errCode}]` : ''
+                }. Navegadores como o Opera GX costumam bloquear codecs proprietários de .mkv/H.264/HEVC — tente abrir este site no Google Chrome ou Microsoft Edge, ou copie o caminho acima.`
+              );
+              setPlaybackError(true);
+            }}
+            className={`w-full h-full object-contain outline-none ${
+              isFullscreen || inPip ? 'max-h-screen' : 'max-h-[calc(100dvh-10.5rem)]'
+            }`}
+          >
+            {subtitles.map((sub, idx) => (
+              <track
+                key={sub.id}
+                kind="subtitles"
+                src={sub.vttUrl}
+                srcLang={sub.language}
+                label={sub.label}
+                default={sub.id === activeSubId || (activeSubId === 'off' && idx === -1)}
+              />
+            ))}
+          </video>
+
+          {/* Clear action strip below native browser popup (e.g., Opera GX Video Popout) */}
+          {!inPip && isNativePip && (
+            <div
+              className="absolute inset-x-0 bottom-14 sm:bottom-16 z-10 flex flex-col items-center justify-center px-4 pointer-events-none"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="pointer-events-auto max-w-xl rounded-xl bg-[#0F1218]/95 border border-white/[0.12] px-4 py-3 shadow-2xl flex flex-col sm:flex-row items-center gap-3 text-center sm:text-left">
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  No popup nativo deste navegador, o próprio navegador bloqueia tela cheia e duplo clique dentro da minijanela.
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleToggleFloatingWindow();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap transition-colors"
+                  >
+                    <PictureInPicture2 className="h-3.5 w-3.5" />
+                    Trazer de volta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleExitFloatingToFullscreen();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.1] hover:bg-white/[0.18] text-white font-medium text-xs whitespace-nowrap transition-colors"
+                  >
+                    <Maximize className="h-3.5 w-3.5 text-amber-400" />
+                    Tela cheia
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Unified Cinema Controls when Mediabunny Web Audio decoder is active */}
+          {useMediabunnyEngine && (
+            <div
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 pb-2.5 px-3 sm:px-4 transition-opacity duration-200 ${
+                controlsVisible || !isPlaying || mbStatus === 'suspended'
+                  ? 'opacity-100'
+                  : 'opacity-0 pointer-events-none'
+              }`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Scrubber */}
+              <div className="mb-2 flex items-center">
+                <input
+                  type="range"
+                  min={0}
+                  max={duration || 0}
+                  step={0.25}
+                  value={currentTime}
+                  onChange={(e) => {
+                    const target = Number(e.target.value);
+                    setCurrentTime(target);
+                    if (videoRef.current) {
+                      videoRef.current.currentTime = target;
+                    }
+                    scheduleHideControls();
+                  }}
+                  aria-label="Linha do tempo do vídeo"
+                  style={{
+                    background: `linear-gradient(to right, #f59e0b ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
+                  }}
+                  className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-amber-400"
+                />
+              </div>
+
+              {/* Action row */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 sm:gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={handleTogglePlayPause}
+                    className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors shrink-0"
+                    aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                    title={isPlaying ? 'Pausar (Espaço)' : 'Reproduzir (Espaço)'}
+                  >
+                    {isPlaying ? (
+                      <Pause className="h-4 w-4 fill-current" />
+                    ) : (
+                      <Play className="h-4 w-4 fill-current" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSeekBy(-10)}
+                    className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors shrink-0"
+                    aria-label="Voltar 10 segundos"
+                    title="Voltar 10s"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSeekBy(10)}
+                    className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors shrink-0"
+                    aria-label="Avançar 10 segundos"
+                    title="Avançar 10s"
+                  >
+                    <RotateCw className="h-4 w-4" />
+                  </button>
+
+                  {/* Unified Volume & Mute */}
+                  <div className="inline-flex items-center gap-1.5 pl-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleToggleEngineMute}
+                      className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors"
+                      aria-label={engineMuted ? 'Ativar áudio' : 'Silenciar áudio'}
+                      title={engineMuted ? 'Ativar áudio (M)' : 'Silenciar áudio (M)'}
+                    >
+                      {engineMuted || engineVolume === 0 ? (
+                        <VolumeX className="h-4 w-4 text-rose-400" />
+                      ) : (
+                        <Volume2 className="h-4 w-4 text-amber-400" />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={engineMuted ? 0 : engineVolume}
+                      onChange={(e) => handleVolumeSliderChange(Number(e.target.value))}
+                      aria-label="Volume"
+                      className="w-14 sm:w-20 h-1 accent-amber-400 cursor-pointer"
+                    />
+                    <span className="hidden sm:inline-block font-mono tabular-nums text-[11px] text-slate-300 w-8">
+                      {Math.round((engineMuted ? 0 : engineVolume) * 100)}%
+                    </span>
+                  </div>
+
+                  <span className="font-mono tabular-nums text-[11px] sm:text-xs text-slate-200 pl-1 whitespace-nowrap truncate">
+                    {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {mbStatus === 'suspended' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        primeAudioContext();
+                        void mbPlayerRef.current?.unlockAudio();
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      Ativar som
+                    </button>
+                  )}
+                  {canUsePip && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleToggleFloatingWindow();
+                      }}
+                      className={`p-1.5 rounded-md transition-colors ${
+                        isFloatingActive
+                          ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                          : 'text-slate-200 hover:text-white hover:bg-white/15'
+                      }`}
+                      aria-label={isFloatingActive ? 'Voltar para o navegador' : 'Abrir em janela flutuante'}
+                      title={
+                        isFloatingActive
+                          ? 'Voltar para o navegador'
+                          : 'Janela flutuante (permite minimizar o navegador)'
+                      }
+                    >
+                      <PictureInPicture2 className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleToggleFullscreen();
+                    }}
+                    className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
+                    aria-label={isFullscreen || (inPip && pipMaximized) ? 'Sair da tela cheia' : 'Tela cheia'}
+                    title={isFullscreen || (inPip && pipMaximized) ? 'Restaurar tamanho (F)' : 'Tela cheia (F)'}
+                  >
+                    {isFullscreen || (inPip && pipMaximized) ? (
+                      <Minimize className="h-4 w-4" />
+                    ) : (
+                      <Maximize className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="max-w-lg text-center px-6 py-8 space-y-4 overflow-y-auto max-h-full">
+          <AlertCircle className="h-10 w-10 text-amber-400 mx-auto" />
+          <h4 className="font-display text-base font-semibold text-white">
+            {playbackError
+              ? 'Formato de áudio/vídeo não suportado por este navegador'
+              : 'Arquivo local indisponível nesta sessão'}
+          </h4>
+          <p className="text-sm text-slate-400 leading-relaxed">
+            {playbackError
+              ? playbackErrorDetail ||
+                `O navegador não conseguiu decodificar o áudio/vídeo deste ${movie.extension} (comum em faixas DTS/AC3, HEVC ou no Opera). Tente abrir no Google Chrome / Microsoft Edge ou copie o caminho no topo.`
+              : 'Para reproduzir aqui dentro do app, selecione a pasta do seu HD abaixo (o navegador zera a permissão de pastas ao recarregar a página dentro desta janela). Se abrir o app em uma aba própria fora da janela embutida, a conexão direta com o HD fica salva.'}
+          </p>
+
+          {!playbackError && (
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              {onReconnectFolder && (
+                <button
+                  type="button"
+                  onClick={onReconnectFolder}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Reconectar Pasta do HD
+                </button>
+              )}
+              {onSelectLocalFile && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-100 font-medium text-xs transition-colors"
+                  >
+                    <FileVideo className="h-3.5 w-3.5" />
+                    Selecionar Só Este Vídeo
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="video/*,.mkv,.avi,.mov,.m4v,.wmv,.webm,.ts,.m2ts,.mpg,.mpeg,.flv,.vob"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        onSelectLocalFile(movie.id, f);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
+        className="w-full max-w-5xl max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
         onPointerDownCapture={() => {
           primeAudioContext();
@@ -623,21 +1311,24 @@ export function VideoPlayerModal({
           }
         }}
       >
-        <div className="flex items-start justify-between px-5 py-3.5 border-b border-white/[0.08] gap-4">
+        <div className="flex items-center justify-between px-3.5 py-2.5 sm:px-5 sm:py-3 border-b border-white/[0.08] gap-3 shrink-0">
           <div className="min-w-0">
-            <h3 className="font-display text-base font-semibold text-white leading-snug break-words">
+            <h3 className="font-display text-sm sm:text-base font-semibold text-white leading-snug truncate">
               {headerTitle}
             </h3>
-            <p className="font-mono text-xs text-slate-400 break-all mt-0.5">{fullDisplayPath}</p>
+            <p className="font-mono text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">
+              {fullDisplayPath}
+            </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={handleCopyPath}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              title="Copiar caminho do arquivo"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Caminho copiado' : 'Copiar caminho'}
+              <span className="hidden sm:inline">{copied ? 'Caminho copiado' : 'Copiar caminho'}</span>
             </button>
             <button
               type="button"
@@ -652,17 +1343,17 @@ export function VideoPlayerModal({
 
         {/* Audio & Subtitle Control Bar */}
         {objectUrl && !playbackError && (
-          <div className="px-5 py-2.5 bg-[#131720] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4">
+          <div className="px-3.5 py-2 sm:px-5 sm:py-2.5 bg-[#131720] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 max-h-[26dvh] overflow-y-auto">
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 min-w-0">
               {/* Audio Track Control */}
               {mbTracks.length > 1 ? (
-                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
                   <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span className="whitespace-nowrap">Áudio:</span>
+                  <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
                   <select
                     value={selectedMbTrackIndex}
                     onChange={(e) => handleSelectMbAudioTrack(Number(e.target.value))}
-                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[260px]"
+                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
                   >
                     {mbTracks.map((t) => (
                       <option key={t.id} value={t.index} disabled={!t.canDecode}>
@@ -673,16 +1364,16 @@ export function VideoPlayerModal({
                   </select>
                 </label>
               ) : audioTracks.length > 1 ? (
-                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
                   <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span className="whitespace-nowrap">Áudio:</span>
+                  <span className="whitespace-nowrap hidden sm:inline">Áudio:</span>
                   <select
                     value={Math.max(
                       0,
                       audioTracks.findIndex((t) => t.enabled)
                     )}
                     onChange={(e) => handleSelectNativeAudioTrack(Number(e.target.value))}
-                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400"
+                    className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[175px] sm:max-w-[260px]"
                   >
                     {audioTracks.map((t) => (
                       <option key={t.index} value={t.index}>
@@ -692,9 +1383,11 @@ export function VideoPlayerModal({
                   </select>
                 </label>
               ) : activeMbTrack && useMediabunnyEngine ? (
-                <div className="inline-flex items-center gap-2 text-xs text-slate-300 whitespace-nowrap">
+                <div className="inline-flex items-center gap-1.5 text-xs text-slate-300 whitespace-nowrap">
                   <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  <span>Áudio: {activeMbTrack.displayLabel}</span>
+                  <span className="truncate max-w-[190px] sm:max-w-none">
+                    Áudio: {activeMbTrack.displayLabel}
+                  </span>
                 </div>
               ) : isLikelyDualAudio && !mbSupportedContainer ? (
                 <button
@@ -715,15 +1408,15 @@ export function VideoPlayerModal({
               ) : null}
 
               {/* Subtitle Selector */}
-              <div className="inline-flex items-center gap-2 text-xs text-slate-300">
+              <div className="inline-flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
                 <Subtitles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                <span className="whitespace-nowrap">Legenda:</span>
+                <span className="whitespace-nowrap hidden sm:inline">Legenda:</span>
                 <select
                   value={activeSubId}
                   onChange={(e) => setActiveSubId(e.target.value)}
-                  className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[230px]"
+                  className="rounded-md bg-[#0B0D11] border border-white/[0.12] px-2 sm:px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[145px] sm:max-w-[230px]"
                 >
-                  <option value="off">Desativada</option>
+                  <option value="off">Sem legenda</option>
                   {subtitles.map((sub) => (
                     <option key={sub.id} value={sub.id}>
                       {sub.label}
@@ -733,7 +1426,7 @@ export function VideoPlayerModal({
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {useMediabunnyEngine && mbStatus === 'suspended' && (
                 <button
                   type="button"
@@ -741,19 +1434,50 @@ export function VideoPlayerModal({
                     primeAudioContext();
                     void mbPlayerRef.current?.unlockAudio();
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Volume2 className="h-3.5 w-3.5" />
                   Ativar som
                 </button>
               )}
+              {canUsePip && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleToggleFloatingWindow();
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    isFloatingActive
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold'
+                      : 'bg-white/[0.07] hover:bg-white/[0.14] text-slate-100'
+                  }`}
+                  title="Abrir em janela separada para poder minimizar o navegador"
+                >
+                  <PictureInPicture2 className="h-3.5 w-3.5 text-current" />
+                  <span>{isFloatingActive ? 'Trazer de volta' : 'Janela flutuante'}</span>
+                </button>
+              )}
+              {isFloatingActive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleExitFloatingToFullscreen();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                  title="Abrir o vídeo em tela cheia no player"
+                >
+                  <Maximize className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Tela cheia</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => subtitleInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-xs font-medium text-slate-100 transition-colors whitespace-nowrap shrink-0"
               >
                 <Subtitles className="h-3.5 w-3.5 text-amber-400" />
-                Carregar Legenda (.srt / .vtt)
+                <span className="hidden sm:inline">Carregar Legenda (.srt / .vtt)</span>
+                <span className="sm:hidden">Legenda (.srt)</span>
               </button>
               <input
                 ref={subtitleInputRef}
@@ -774,7 +1498,7 @@ export function VideoPlayerModal({
 
         {/* Inline decoder notice only if an unsupported codec error happens */}
         {objectUrl && !playbackError && mbStatus === 'error' && mbErrorDetail && (
-          <div className="px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+          <div className="px-4 sm:px-5 py-2 bg-rose-500/10 border-b border-rose-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200 shrink-0">
             <span>{mbErrorDetail}</span>
             {useMediabunnyEngine && (
               <button
@@ -790,7 +1514,7 @@ export function VideoPlayerModal({
 
         {/* Fallback Dual Audio Flag tip only for containers Mediabunny cannot parse */}
         {objectUrl && !playbackError && showAudioFlagTip && !mbSupportedContainer && audioTracks.length <= 1 && (
-          <div className="px-5 py-2.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
+          <div className="px-4 sm:px-5 py-2.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100 shrink-0">
             <p className="leading-relaxed">
               Para este formato antigo, o navegador oculta faixas extras por padrão. Você pode habilitar{' '}
               <code className="px-1.5 py-0.5 rounded bg-black/40 text-amber-300">
@@ -809,282 +1533,112 @@ export function VideoPlayerModal({
           </div>
         )}
 
-        <div
-          ref={playerStageRef}
-          onMouseMove={() => {
-            if (useMediabunnyEngine) scheduleHideControls();
-          }}
-          onMouseLeave={() => {
-            if (useMediabunnyEngine && isPlaying) setControlsVisible(false);
-          }}
-          className={`relative bg-black flex items-center justify-center select-none ${
-            isFullscreen ? 'w-screen h-screen' : 'aspect-video'
-          }`}
-        >
-          {objectUrl && !playbackError ? (
-            <>
-              <video
-                key={objectUrl}
-                ref={videoRef}
-                src={objectUrl}
-                controls={!useMediabunnyEngine}
-                autoPlay
-                playsInline
-                preload="metadata"
-                onClick={useMediabunnyEngine ? handleTogglePlayPause : undefined}
-                onDoubleClick={useMediabunnyEngine ? handleToggleFullscreen : undefined}
-                onLoadedMetadata={(e) => {
-                  if (!useMediabunnyEngine && e.currentTarget.muted) {
-                    e.currentTarget.muted = false;
-                  }
-                  syncAudioTracks();
-                  setDuration(e.currentTarget.duration || 0);
-                }}
-                onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
-                onPlay={() => {
-                  setIsPlaying(true);
-                  scheduleHideControls();
-                }}
-                onPause={() => {
-                  setIsPlaying(false);
-                  setControlsVisible(true);
-                }}
-                onError={() => {
-                  const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
-                  const audioCodecs = embeddedTracks
-                    .filter((t) => t.kind === 'audio')
-                    .map((t) => t.codecId.replace(/^A_/, ''))
-                    .filter(Boolean);
-                  const errCode = videoRef.current?.error?.code;
-                  const hints: string[] = [];
-                  if (videoCodec.includes('HEVC') || videoCodec.includes('H265')) {
-                    hints.push('vídeo em HEVC/x265');
-                  } else if (videoCodec) {
-                    hints.push(`vídeo ${videoCodec.replace(/^V_/, '')}`);
-                  }
-                  if (audioCodecs.length > 0) {
-                    hints.push(`áudio ${audioCodecs.join('/')}`);
-                  }
-                  const codecNote = hints.length > 0 ? ` (${hints.join(', ')})` : '';
-                  setPlaybackErrorDetail(
-                    `Este navegador não conseguiu reproduzir o formato ${movie.extension}${codecNote}${
-                      errCode ? ` [cód. ${errCode}]` : ''
-                    }. Navegadores como o Opera GX costumam bloquear codecs proprietários de .mkv/H.264/HEVC — tente abrir este site no Google Chrome ou Microsoft Edge, ou copie o caminho acima.`
-                  );
-                  setPlaybackError(true);
-                }}
-                className={`w-full h-full outline-none ${
-                  isFullscreen ? 'max-h-screen' : 'max-h-[75vh]'
-                }`}
-              >
-                {subtitles.map((sub, idx) => (
-                  <track
-                    key={sub.id}
-                    kind="subtitles"
-                    src={sub.vttUrl}
-                    srcLang={sub.language}
-                    label={sub.label}
-                    default={sub.id === activeSubId || (activeSubId === 'off' && idx === -1)}
-                  />
-                ))}
-              </video>
-
-              {/* Unified Cinema Controls when Mediabunny Web Audio decoder is active */}
-              {useMediabunnyEngine && (
-                <div
-                  className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-10 pb-3 px-4 transition-opacity duration-200 ${
-                    controlsVisible || !isPlaying || mbStatus === 'suspended'
-                      ? 'opacity-100'
-                      : 'opacity-0 pointer-events-none'
-                  }`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {/* Scrubber */}
-                  <div className="mb-2.5 flex items-center">
-                    <input
-                      type="range"
-                      min={0}
-                      max={duration || 0}
-                      step={0.25}
-                      value={currentTime}
-                      onChange={(e) => {
-                        const target = Number(e.target.value);
-                        setCurrentTime(target);
-                        if (videoRef.current) {
-                          videoRef.current.currentTime = target;
-                        }
-                        scheduleHideControls();
-                      }}
-                      aria-label="Linha do tempo do vídeo"
-                      style={{
-                        background: `linear-gradient(to right, #f59e0b ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
-                      }}
-                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-amber-400"
-                    />
-                  </div>
-
-                  {/* Action row */}
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 sm:gap-3">
-                      <button
-                        type="button"
-                        onClick={handleTogglePlayPause}
-                        className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors"
-                        aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                        title={isPlaying ? 'Pausar (Espaço)' : 'Reproduzir (Espaço)'}
-                      >
-                        {isPlaying ? (
-                          <Pause className="h-4 w-4 fill-current" />
-                        ) : (
-                          <Play className="h-4 w-4 fill-current" />
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleSeekBy(-10)}
-                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
-                        aria-label="Voltar 10 segundos"
-                        title="Voltar 10s"
-                      >
-                        <RotateCcw className="h-4 w-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleSeekBy(10)}
-                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
-                        aria-label="Avançar 10 segundos"
-                        title="Avançar 10s"
-                      >
-                        <RotateCw className="h-4 w-4" />
-                      </button>
-
-                      {/* Unified Volume & Mute */}
-                      <div className="inline-flex items-center gap-1.5 pl-1">
-                        <button
-                          type="button"
-                          onClick={handleToggleEngineMute}
-                          className="p-1.5 rounded-md text-white hover:bg-white/15 transition-colors"
-                          aria-label={engineMuted ? 'Ativar áudio' : 'Silenciar áudio'}
-                          title={engineMuted ? 'Ativar áudio (M)' : 'Silenciar áudio (M)'}
-                        >
-                          {engineMuted || engineVolume === 0 ? (
-                            <VolumeX className="h-4 w-4 text-rose-400" />
-                          ) : (
-                            <Volume2 className="h-4 w-4 text-amber-400" />
-                          )}
-                        </button>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={engineMuted ? 0 : engineVolume}
-                          onChange={(e) => handleVolumeSliderChange(Number(e.target.value))}
-                          aria-label="Volume"
-                          className="w-20 h-1 accent-amber-400 cursor-pointer"
-                        />
-                        <span className="font-mono tabular-nums text-[11px] text-slate-300 w-8">
-                          {Math.round((engineMuted ? 0 : engineVolume) * 100)}%
-                        </span>
-                      </div>
-
-                      <span className="font-mono tabular-nums text-xs text-slate-200 pl-1 whitespace-nowrap">
-                        {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      {mbStatus === 'suspended' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            primeAudioContext();
-                            void mbPlayerRef.current?.unlockAudio();
-                          }}
-                          className="px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors"
-                        >
-                          Ativar som
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleToggleFullscreen}
-                        className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
-                        aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-                        title={isFullscreen ? 'Sair da tela cheia (F)' : 'Tela cheia (F)'}
-                      >
-                        {isFullscreen ? (
-                          <Minimize className="h-4 w-4" />
-                        ) : (
-                          <Maximize className="h-4 w-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="max-w-lg text-center px-6 py-10 space-y-4">
-              <AlertCircle className="h-10 w-10 text-amber-400 mx-auto" />
+        {pipContainer ? (
+          <div className="flex-1 min-h-[200px] bg-black flex flex-col items-center justify-center px-6 py-10 text-center space-y-4">
+            <PictureInPicture2 className="h-10 w-10 text-amber-400" />
+            <div className="space-y-1.5 max-w-md">
               <h4 className="font-display text-base font-semibold text-white">
-                {playbackError
-                  ? 'Formato de áudio/vídeo não suportado por este navegador'
-                  : 'Arquivo local indisponível nesta sessão'}
+                Reproduzindo em janela flutuante
               </h4>
               <p className="text-sm text-slate-400 leading-relaxed">
-                {playbackError
-                  ? playbackErrorDetail ||
-                    `O navegador não conseguiu decodificar o áudio/vídeo deste ${movie.extension} (comum em faixas DTS/AC3, HEVC ou no Opera). Tente abrir no Google Chrome / Microsoft Edge ou copie o caminho no topo.`
-                  : 'Para reproduzir aqui dentro do app, selecione a pasta do seu HD abaixo (o navegador zera a permissão de pastas ao recarregar a página dentro desta janela). Se abrir o app em uma aba própria fora da janela embutida, a conexão direta com o HD fica salva.'}
+                Você já pode minimizar o navegador — o vídeo continua na janela separada com áudio e controles ativos.
               </p>
-
-              {!playbackError && (
-                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                  {onReconnectFolder && (
-                    <button
-                      type="button"
-                      onClick={onReconnectFolder}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      Reconectar Pasta do HD
-                    </button>
-                  )}
-                  {onSelectLocalFile && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-100 font-medium text-xs transition-colors"
-                      >
-                        <FileVideo className="h-3.5 w-3.5" />
-                        Selecionar Só Este Vídeo
-                      </button>
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="video/*,.mkv,.avi,.mov,.m4v,.wmv,.webm,.ts,.m2ts,.mpg,.mpeg,.flv,.vob"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) {
-                            onSelectLocalFile(movie.id, f);
-                            e.target.value = '';
-                          }
-                        }}
-                      />
-                    </>
-                  )}
-                </div>
-              )}
             </div>
-          )}
-        </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  void handleToggleFloatingWindow();
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" />
+                Trazer vídeo de volta
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleExitFloatingToFullscreen();
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white font-medium text-xs transition-colors"
+              >
+                <Maximize className="h-3.5 w-3.5 text-amber-400" />
+                Tela cheia
+              </button>
+            </div>
+          </div>
+        ) : (
+          renderVideoStage(false)
+        )}
       </div>
+
+      {pipContainer &&
+        createPortal(
+          <div className="w-full h-full flex flex-col bg-black overflow-hidden">
+            <div className="px-3 py-1.5 bg-[#131720] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+              <span className="font-display text-xs font-semibold text-white truncate">
+                {headerTitle}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {mbTracks.length > 1 && (
+                  <select
+                    value={selectedMbTrackIndex}
+                    onChange={(e) => handleSelectMbAudioTrack(Number(e.target.value))}
+                    aria-label="Selecionar faixa de áudio"
+                    className="rounded bg-[#0B0D11] border border-white/[0.12] px-2 py-0.5 text-[11px] text-white focus:outline-none focus:border-amber-400 max-w-[140px]"
+                  >
+                    {mbTracks.map((t) => (
+                      <option key={t.id} value={t.index} disabled={!t.canDecode}>
+                        {t.displayLabel}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {subtitles.length > 0 && (
+                  <select
+                    value={activeSubId}
+                    onChange={(e) => setActiveSubId(e.target.value)}
+                    aria-label="Selecionar legenda"
+                    className="rounded bg-[#0B0D11] border border-white/[0.12] px-2 py-0.5 text-[11px] text-white focus:outline-none focus:border-amber-400 max-w-[110px]"
+                  >
+                    <option value="off">Sem legenda</option>
+                    {subtitles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleToggleFullscreen();
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.08] hover:bg-white/[0.16] text-[11px] font-medium text-white whitespace-nowrap transition-colors"
+                  title={pipMaximized ? 'Restaurar janela' : 'Expandir janela ao máximo'}
+                >
+                  {pipMaximized ? (
+                    <Minimize className="h-3 w-3 text-amber-400" />
+                  ) : (
+                    <Maximize className="h-3 w-3 text-amber-400" />
+                  )}
+                  <span>{pipMaximized ? 'Restaurar' : 'Tela cheia'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleToggleFloatingWindow();
+                  }}
+                  className="px-2.5 py-1 rounded bg-white/[0.08] hover:bg-white/[0.16] text-[11px] font-medium text-white whitespace-nowrap transition-colors"
+                >
+                  Voltar ao app
+                </button>
+              </div>
+            </div>
+            {renderVideoStage(true)}
+          </div>,
+          pipContainer
+        )}
     </div>
   );
 }

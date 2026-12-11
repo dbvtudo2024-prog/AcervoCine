@@ -30,6 +30,7 @@ export type MediabunnyAudioStatus =
 
 export interface MediabunnyAudioPlayerCallbacks {
   onStatusChange?: (status: MediabunnyAudioStatus, detail?: string) => void;
+  onVolumeChange?: (volume: number, muted: boolean) => void;
 }
 
 type MediabunnyModule = typeof import('mediabunny');
@@ -37,9 +38,16 @@ type MediabunnyInput = import('mediabunny').Input;
 type MediabunnyAudioSink = import('mediabunny').AudioBufferSink;
 type WrappedAudioBuffer = import('mediabunny').WrappedAudioBuffer;
 
+interface CapturedNativeAudio {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  nativeGain: GainNode;
+}
+
 let decodersRegistered = false;
 let initPromise: Promise<MediabunnyModule> | null = null;
 let sharedAudioCtx: AudioContext | null = null;
+const capturedVideoElements = new WeakMap<HTMLVideoElement, CapturedNativeAudio>();
 
 function getOrCreateSharedAudioContext(): AudioContext {
   if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
@@ -258,6 +266,8 @@ export class MediabunnyAudioSyncPlayer {
   private loopGeneration = 0;
   private disposed = false;
   private originalVideoMuted = false;
+  private nativeAudioCaptured = false;
+  private syncingVideoVolume = false;
   private isSeeking = false;
   private unlockListenersAttached = false;
 
@@ -299,7 +309,6 @@ export class MediabunnyAudioSyncPlayer {
     if (this.disposed) return;
 
     this.originalVideoMuted = this.videoEl.muted;
-    this.videoEl.muted = true;
 
     this.input = new mb.Input({
       formats: mb.ALL_FORMATS,
@@ -330,6 +339,48 @@ export class MediabunnyAudioSyncPlayer {
 
     this.audioCtx = getOrCreateSharedAudioContext();
     this.audioCtx.addEventListener('statechange', this.boundOnCtxStateChange);
+
+    // Silence native <video> audio through Web Audio instead of videoEl.muted = true
+    // so browser Picture-in-Picture shows active sound (🔊) and lets users mute/unmute from PiP.
+    const existingCapture = capturedVideoElements.get(this.videoEl);
+    if (existingCapture && existingCapture.ctx === this.audioCtx) {
+      try {
+        existingCapture.nativeGain.gain.setValueAtTime(0, this.audioCtx.currentTime);
+        this.nativeAudioCaptured = true;
+      } catch {
+        this.nativeAudioCaptured = false;
+      }
+    } else if (!existingCapture) {
+      try {
+        const source = this.audioCtx.createMediaElementSource(this.videoEl);
+        const nativeGain = this.audioCtx.createGain();
+        nativeGain.gain.setValueAtTime(0, this.audioCtx.currentTime);
+        source.connect(nativeGain);
+        nativeGain.connect(this.audioCtx.destination);
+        capturedVideoElements.set(this.videoEl, {
+          ctx: this.audioCtx,
+          source,
+          nativeGain,
+        });
+        this.nativeAudioCaptured = true;
+      } catch {
+        this.nativeAudioCaptured = false;
+      }
+    } else {
+      this.nativeAudioCaptured = false;
+    }
+
+    this.syncingVideoVolume = true;
+    try {
+      if (this.nativeAudioCaptured) {
+        this.videoEl.muted = this.muted;
+        this.videoEl.volume = this.volume;
+      } else {
+        this.videoEl.muted = true;
+      }
+    } finally {
+      this.syncingVideoVolume = false;
+    }
 
     this.gainNode = this.audioCtx.createGain();
     // Force proper 5.1/7.1 -> Stereo speaker downmix so Center dialogue never disappears
@@ -454,6 +505,14 @@ export class MediabunnyAudioSyncPlayer {
       const target = this.muted ? 0 : this.volume;
       this.gainNode.gain.setTargetAtTime(target, this.audioCtx.currentTime, 0.015);
     }
+    if (this.nativeAudioCaptured) {
+      this.syncingVideoVolume = true;
+      try {
+        this.videoEl.volume = this.volume;
+      } finally {
+        this.syncingVideoVolume = false;
+      }
+    }
   }
 
   setMuted(nextMuted: boolean): void {
@@ -461,6 +520,14 @@ export class MediabunnyAudioSyncPlayer {
     if (this.gainNode && this.audioCtx) {
       const target = this.muted ? 0 : this.volume;
       this.gainNode.gain.setTargetAtTime(target, this.audioCtx.currentTime, 0.015);
+    }
+    if (this.nativeAudioCaptured) {
+      this.syncingVideoVolume = true;
+      try {
+        this.videoEl.muted = this.muted;
+      } finally {
+        this.syncingVideoVolume = false;
+      }
     }
   }
 
@@ -577,10 +644,26 @@ export class MediabunnyAudioSyncPlayer {
   }
 
   private handleVideoVolumeChange(): void {
-    if (this.disposed) return;
-    if (!this.videoEl.muted) {
-      this.videoEl.muted = true;
+    if (this.disposed || this.syncingVideoVolume) return;
+    if (!this.nativeAudioCaptured) {
+      if (!this.videoEl.muted) {
+        this.videoEl.muted = true;
+      }
+      return;
     }
+
+    const nextMuted = this.videoEl.muted;
+    const nextVolume = Math.max(0, Math.min(1, this.videoEl.volume));
+    const changed = nextMuted !== this.muted || Math.abs(nextVolume - this.volume) > 0.001;
+    if (!changed) return;
+
+    this.muted = nextMuted;
+    this.volume = nextVolume;
+    if (this.gainNode && this.audioCtx) {
+      const target = this.muted ? 0 : this.volume;
+      this.gainNode.gain.setTargetAtTime(target, this.audioCtx.currentTime, 0.015);
+    }
+    this.callbacks?.onVolumeChange?.(this.volume, this.muted);
   }
 
   private stopScheduledAudio(): void {
@@ -626,12 +709,12 @@ export class MediabunnyAudioSyncPlayer {
       let decodedBuffersCount = 0;
       try {
         while (!this.disposed && gen === this.loopGeneration) {
-          // Keep max ~1.8s of decoded audio queued ahead to limit RAM usage on 2h+ movies
+          // Keep ~3.5s of decoded audio queued ahead so minimized browser timer throttling never causes dropouts
           while (
             !this.disposed &&
             gen === this.loopGeneration &&
             nextCtxTime !== null &&
-            nextCtxTime - audioCtx.currentTime > 1.8
+            nextCtxTime - audioCtx.currentTime > 3.5
           ) {
             await sleep(75);
           }
@@ -755,15 +838,27 @@ export class MediabunnyAudioSyncPlayer {
     this.detachGestureUnlockers();
     this.unbindVideoEvents();
 
+    const captured = capturedVideoElements.get(this.videoEl);
+    if (captured && captured.ctx === this.audioCtx && this.audioCtx) {
+      try {
+        captured.nativeGain.gain.setValueAtTime(1, this.audioCtx.currentTime);
+        if (this.audioCtx.state === 'suspended') {
+          void this.audioCtx.resume().catch(() => {});
+        }
+      } catch {
+        // Ignore
+      }
+    } else if (!this.nativeAudioCaptured) {
+      try {
+        this.videoEl.muted = this.originalVideoMuted;
+      } catch {
+        // Ignore if element detached
+      }
+    }
+
     if (this.audioCtx) {
       this.audioCtx.removeEventListener('statechange', this.boundOnCtxStateChange);
       this.audioCtx = null;
-    }
-
-    try {
-      this.videoEl.muted = this.originalVideoMuted;
-    } catch {
-      // Ignore if element detached
     }
 
     try {
