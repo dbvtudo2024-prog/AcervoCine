@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import {
   AlertCircle,
   Check,
@@ -154,6 +154,7 @@ export function VideoPlayerModal({
   const [pipStageSlot, setPipStageSlot] = useState<HTMLDivElement | null>(null);
   const [pipMaximized, setPipMaximized] = useState(false);
   const [isNativePip, setIsNativePip] = useState(false);
+  const [needsFullscreenTap, setNeedsFullscreenTap] = useState(false);
   const [resumedBannerTime, setResumedBannerTime] = useState<number | null>(null);
   const [stageHost] = useState<HTMLDivElement | null>(() =>
     typeof document !== 'undefined' ? document.createElement('div') : null
@@ -429,7 +430,9 @@ export function VideoPlayerModal({
     const onFullscreenChange = () => {
       const pipFs = pipWindow?.document?.fullscreenElement;
       const active = Boolean(document.fullscreenElement || pipFs);
-      if (!active) {
+      if (active) {
+        setNeedsFullscreenTap(false);
+      } else {
         lastFullscreenExitAtRef.current = Date.now();
       }
       setIsFullscreen(active);
@@ -716,74 +719,15 @@ export function VideoPlayerModal({
     [scheduleHideControls]
   );
 
-  const handleToggleFullscreen = useCallback(async () => {
-    const stage = playerStageRef.current;
-    if (!stage) return;
-
-    const v = videoRef.current;
-    if (v && document.pictureInPictureElement === v) {
-      await document.exitPictureInPicture().catch(() => {});
-      await stage.requestFullscreen().catch(() => {});
-      return;
-    }
-
-    if (pipWindow) {
-      const pipDoc = pipWindow.document;
-      if (pipDoc.fullscreenElement) {
-        await pipDoc.exitFullscreen().catch(() => {});
-        return;
-      }
-      try {
-        await stage.requestFullscreen();
-        return;
-      } catch {
-        // Chromium blocks element.requestFullscreen() inside Document PiP; expand/restore PiP window bounds instead
-        if (!pipMaximized) {
-          pipPrevBoundsRef.current = {
-            x: pipWindow.screenX,
-            y: pipWindow.screenY,
-            w: pipWindow.outerWidth,
-            h: pipWindow.outerHeight,
-          };
-          const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
-          try {
-            pipWindow.moveTo(scr.availLeft ?? 0, scr.availTop ?? 0);
-            pipWindow.resizeTo(scr.availWidth, scr.availHeight);
-            setPipMaximized(true);
-          } catch {
-            // Ignore resize restrictions
-          }
-        } else {
-          const prev = pipPrevBoundsRef.current;
-          try {
-            if (prev) {
-              pipWindow.moveTo(prev.x, prev.y);
-              pipWindow.resizeTo(prev.w, prev.h);
-            } else {
-              pipWindow.resizeTo(854, 520);
-            }
-          } catch {
-            // Ignore resize restrictions
-          }
-          setPipMaximized(false);
-        }
-        return;
-      }
-    }
-
-    const targetDoc = stage.ownerDocument || document;
-    if (targetDoc.fullscreenElement) {
-      await targetDoc.exitFullscreen().catch(() => {});
-    } else {
-      await stage.requestFullscreen().catch(() => {});
-    }
-  }, [pipWindow, pipMaximized]);
-
   const handleExitFloatingToFullscreen = useCallback(async () => {
     const v = videoRef.current;
     if (v && document.pictureInPictureElement === v) {
       await document.exitPictureInPicture().catch(() => {});
-      await playerStageRef.current?.requestFullscreen().catch(() => {});
+      try {
+        await playerStageRef.current?.requestFullscreen();
+      } catch {
+        setNeedsFullscreenTap(true);
+      }
       return;
     }
     if (pipWindow && v) {
@@ -793,20 +737,74 @@ export function VideoPlayerModal({
         time: v.currentTime || 0,
         shouldPlay: wasPlaying,
       };
-      pendingFullscreenRef.current = true;
+      try {
+        window.focus();
+      } catch {
+        // Ignore focus restrictions
+      }
+      flushSync(() => {
+        setPipStageSlot(null);
+        setPipContainer(null);
+        setPipWindow(null);
+        setPipMaximized(false);
+      });
       try {
         pipWindow.close();
       } catch {
         // Ignore
       }
-      setPipStageSlot(null);
-      setPipContainer(null);
-      setPipWindow(null);
-      setPipMaximized(false);
+      try {
+        window.focus();
+      } catch {
+        // Ignore focus restrictions
+      }
+      const stage = playerStageRef.current;
+      if (stage) {
+        try {
+          await stage.requestFullscreen();
+          setNeedsFullscreenTap(false);
+        } catch {
+          setNeedsFullscreenTap(true);
+        }
+      }
       return;
     }
-    await handleToggleFullscreen();
-  }, [pipWindow, handleToggleFullscreen]);
+    const stage = playerStageRef.current;
+    if (!stage) return;
+    const targetDoc = stage.ownerDocument || document;
+    if (targetDoc.fullscreenElement) {
+      await targetDoc.exitFullscreen().catch(() => {});
+    } else {
+      try {
+        await stage.requestFullscreen();
+      } catch {
+        setNeedsFullscreenTap(true);
+      }
+    }
+  }, [pipWindow]);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const stage = playerStageRef.current;
+    if (!stage) return;
+
+    const v = videoRef.current;
+    if ((v && document.pictureInPictureElement === v) || pipWindow) {
+      await handleExitFloatingToFullscreen();
+      return;
+    }
+
+    const targetDoc = stage.ownerDocument || document;
+    if (targetDoc.fullscreenElement) {
+      await targetDoc.exitFullscreen().catch(() => {});
+    } else {
+      try {
+        await stage.requestFullscreen();
+        setNeedsFullscreenTap(false);
+      } catch {
+        setNeedsFullscreenTap(true);
+      }
+    }
+  }, [pipWindow, handleExitFloatingToFullscreen]);
 
   useEffect(() => {
     if (!pipContainer && pendingFullscreenRef.current) {
@@ -814,7 +812,9 @@ export function VideoPlayerModal({
       window.focus();
       const stage = playerStageRef.current;
       if (stage) {
-        void stage.requestFullscreen().catch(() => {});
+        void stage.requestFullscreen().catch(() => {
+          setNeedsFullscreenTap(true);
+        });
       }
     }
   }, [pipContainer]);
@@ -1283,6 +1283,34 @@ export function VideoPlayerModal({
             </div>
           )}
 
+          {/* Fallback Fullscreen prompt if browser blocked cross-window fullscreen activation */}
+          {needsFullscreenTap && !isFullscreen && !inPip && (
+            <div
+              className="absolute top-3 right-3 z-20 flex items-center gap-2 rounded-lg bg-[#0F1218]/95 border border-amber-400/40 px-3 py-2 text-xs text-white shadow-xl backdrop-blur-sm"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setNeedsFullscreenTap(false);
+                  void playerStageRef.current?.requestFullscreen().catch(() => {});
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold transition-colors"
+              >
+                <Maximize className="h-3.5 w-3.5" />
+                Clique para Tela cheia
+              </button>
+              <button
+                type="button"
+                onClick={() => setNeedsFullscreenTap(false)}
+                className="p-1 text-slate-400 hover:text-white"
+                aria-label="Dispensar"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Clear action strip below native browser popup (e.g., Opera GX Video Popout) */}
           {!inPip && isNativePip && (
             <div
@@ -1465,10 +1493,10 @@ export function VideoPlayerModal({
                       void handleToggleFullscreen();
                     }}
                     className="p-1.5 rounded-md text-slate-200 hover:text-white hover:bg-white/15 transition-colors"
-                    aria-label={isFullscreen || (inPip && pipMaximized) ? 'Sair da tela cheia' : 'Tela cheia'}
-                    title={isFullscreen || (inPip && pipMaximized) ? 'Restaurar tamanho (F)' : 'Tela cheia (F)'}
+                    aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+                    title={isFullscreen ? 'Sair da tela cheia (F)' : 'Tela cheia (F)'}
                   >
-                    {isFullscreen || (inPip && pipMaximized) ? (
+                    {isFullscreen ? (
                       <Minimize className="h-4 w-4" />
                     ) : (
                       <Maximize className="h-4 w-4" />
@@ -1882,17 +1910,13 @@ export function VideoPlayerModal({
                 <button
                   type="button"
                   onClick={() => {
-                    void handleToggleFullscreen();
+                    void handleExitFloatingToFullscreen();
                   }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.08] hover:bg-white/[0.16] text-[11px] font-medium text-white whitespace-nowrap transition-colors"
-                  title={pipMaximized ? 'Restaurar janela' : 'Expandir janela ao máximo'}
+                  title="Abrir o vídeo em tela cheia no navegador"
                 >
-                  {pipMaximized ? (
-                    <Minimize className="h-3 w-3 text-amber-400" />
-                  ) : (
-                    <Maximize className="h-3 w-3 text-amber-400" />
-                  )}
-                  <span>{pipMaximized ? 'Restaurar' : 'Tela cheia'}</span>
+                  <Maximize className="h-3 w-3 text-amber-400" />
+                  <span>Tela cheia</span>
                 </button>
                 <button
                   type="button"
