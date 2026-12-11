@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Edit3,
@@ -14,7 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import type { CatalogCandidate, MovieEntry, SeriesGroup } from '../types/movie';
-import { formatBytes, formatEpisodeCode } from '../utils/filenameParser';
+import {
+  formatBytes,
+  formatEpisodeCode,
+  formatPlaybackTime,
+  getPlaybackProgressPct,
+} from '../utils/filenameParser';
 import { PosterArtwork } from './PosterArtwork';
 
 interface SeriesDetailModalProps {
@@ -44,6 +49,7 @@ interface SeriesDetailModalProps {
     >
   ) => void;
   onConvertEpisodeToMovie: (episode: MovieEntry) => void;
+  escapeEnabled?: boolean;
 }
 
 export function SeriesDetailModal({
@@ -56,6 +62,7 @@ export function SeriesDetailModal({
   onApplySeriesCandidate,
   onUpdateSeriesFields,
   onConvertEpisodeToMovie,
+  escapeEnabled = true,
 }: SeriesDetailModalProps) {
   const [tab, setTab] = useState<'episodes' | 'rematch' | 'edit'>('episodes');
   const [selectedSeason, setSelectedSeason] = useState<number | 'all'>('all');
@@ -100,6 +107,35 @@ export function SeriesDetailModal({
         return a.fileName.localeCompare(b.fileName, 'pt-BR');
       });
   }, [series, selectedSeason]);
+
+  const resumeEpisode = useMemo(() => {
+    if (!series) return null;
+    const inProgress = series.episodes.filter(
+      (ep) => (ep.playbackPositionSeconds ?? 0) >= 2 && !ep.watched
+    );
+    if (inProgress.length === 0) return null;
+    return [...inProgress].sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))[0];
+  }, [series]);
+
+  useEffect(() => {
+    if (!series || !escapeEnabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (editingEpId) {
+        setEditingEpId(null);
+        return;
+      }
+      if (renamingSeries) {
+        setRenamingSeries(false);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [series, escapeEnabled, editingEpId, renamingSeries, onClose]);
 
   if (!series) return null;
 
@@ -280,6 +316,24 @@ export function SeriesDetailModal({
                     status={series.catalogStatus}
                     className="aspect-[2/3] w-full rounded-lg"
                   />
+
+                  {resumeEpisode && (
+                    <button
+                      type="button"
+                      onClick={() => onPlayEpisode(resumeEpisode)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current shrink-0" />
+                      <span className="truncate">
+                        Continuar{' '}
+                        {formatEpisodeCode(
+                          resumeEpisode.seasonNumber,
+                          resumeEpisode.episodeNumber
+                        )}{' '}
+                        ({formatPlaybackTime(resumeEpisode.playbackPositionSeconds ?? 0)})
+                      </span>
+                    </button>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -601,7 +655,31 @@ export function SeriesDetailModal({
                                     .filter(Boolean)
                                     .join(' · ')}
                                 </span>
+                                {ep.playbackPositionSeconds && ep.playbackPositionSeconds >= 2 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-amber-400">
+                                      Parou em {formatPlaybackTime(ep.playbackPositionSeconds)}
+                                    </span>
+                                  </>
+                                )}
                               </div>
+                              {getPlaybackProgressPct(
+                                ep.playbackPositionSeconds,
+                                ep.playbackDurationSeconds
+                              ) > 0 && (
+                                <div className="mt-1.5 h-1 w-full max-w-[240px] rounded-full bg-white/[0.08] overflow-hidden">
+                                  <div
+                                    className="h-full bg-amber-400"
+                                    style={{
+                                      width: `${getPlaybackProgressPct(
+                                        ep.playbackPositionSeconds,
+                                        ep.playbackDurationSeconds
+                                      )}%`,
+                                    }}
+                                  />
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -652,7 +730,9 @@ export function SeriesDetailModal({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
                             >
                               <Play className="h-3 w-3 fill-current" />
-                              Assistir
+                              {ep.playbackPositionSeconds && ep.playbackPositionSeconds >= 2
+                                ? 'Continuar'
+                                : 'Assistir'}
                             </button>
                           </div>
                         )}

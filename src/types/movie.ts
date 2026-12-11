@@ -43,6 +43,9 @@ export interface MovieEntry {
   notes: string;
   addedAt: number;
   hasFileHandle: boolean;
+  playbackPositionSeconds?: number;
+  playbackDurationSeconds?: number;
+  lastPlayedAt?: number;
 }
 
 export interface SeriesGroup {

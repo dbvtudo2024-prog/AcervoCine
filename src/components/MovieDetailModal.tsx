@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   Edit3,
@@ -15,7 +15,13 @@ import {
   X,
 } from 'lucide-react';
 import type { CatalogCandidate, MovieEntry } from '../types/movie';
-import { formatBytes, formatRuntime, makeSeriesKey } from '../utils/filenameParser';
+import {
+  formatBytes,
+  formatPlaybackTime,
+  formatRuntime,
+  getPlaybackProgressPct,
+  makeSeriesKey,
+} from '../utils/filenameParser';
 import { PosterArtwork } from './PosterArtwork';
 
 interface MovieDetailModalProps {
@@ -26,6 +32,7 @@ interface MovieDetailModalProps {
   onPlayMovie: (movie: MovieEntry) => void;
   onApplyCandidate: (movie: MovieEntry, candidate: CatalogCandidate) => void;
   onConvertToSeries?: (movie: MovieEntry) => void;
+  escapeEnabled?: boolean;
 }
 
 export function MovieDetailModal({
@@ -36,6 +43,7 @@ export function MovieDetailModal({
   onPlayMovie,
   onApplyCandidate,
   onConvertToSeries,
+  escapeEnabled = true,
 }: MovieDetailModalProps) {
   const [tab, setTab] = useState<'details' | 'rematch' | 'edit'>('details');
   const [renamingInline, setRenamingInline] = useState(false);
@@ -55,6 +63,22 @@ export function MovieDetailModal({
   const [editRuntime, setEditRuntime] = useState('');
   const [editSynopsis, setEditSynopsis] = useState('');
   const [editPosterUrl, setEditPosterUrl] = useState('');
+
+  useEffect(() => {
+    if (!movie || !escapeEnabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (renamingInline) {
+        setRenamingInline(false);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [movie, escapeEnabled, renamingInline, onClose]);
 
   if (!movie) return null;
 
@@ -228,14 +252,30 @@ export function MovieDetailModal({
             <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] gap-7 items-start">
               {/* Left Column: Poster + Quick Actions */}
               <div className="space-y-4">
-                <PosterArtwork
-                  posterUrl={movie.posterUrl}
-                  title={movie.title}
-                  year={movie.year}
-                  extension={movie.extension}
-                  status={movie.catalogStatus}
-                  className="aspect-[2/3] w-full rounded-lg"
-                />
+                <div className="relative">
+                  <PosterArtwork
+                    posterUrl={movie.posterUrl}
+                    title={movie.title}
+                    year={movie.year}
+                    extension={movie.extension}
+                    status={movie.catalogStatus}
+                    className="aspect-[2/3] w-full rounded-lg"
+                  />
+                  {getPlaybackProgressPct(movie.playbackPositionSeconds, movie.playbackDurationSeconds) >
+                    0 && (
+                    <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/70 rounded-b-lg overflow-hidden">
+                      <div
+                        className="h-full bg-amber-400"
+                        style={{
+                          width: `${getPlaybackProgressPct(
+                            movie.playbackPositionSeconds,
+                            movie.playbackDurationSeconds
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -243,7 +283,9 @@ export function MovieDetailModal({
                   className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors"
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  Assistir Filme
+                  {movie.playbackPositionSeconds && movie.playbackPositionSeconds >= 2
+                    ? `Continuar (${formatPlaybackTime(movie.playbackPositionSeconds)})`
+                    : 'Assistir Filme'}
                 </button>
 
                 <div className="grid grid-cols-2 gap-2">

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FolderSearch, HardDrive, Upload, X, FileVideo, Sparkles } from 'lucide-react';
 
 interface ScanDriveModalProps {
@@ -9,6 +9,7 @@ interface ScanDriveModalProps {
   onScanFilesInput: (files: FileList) => void;
   onDropFiles: (dataTransfer: DataTransfer) => void;
   onRunSampleScan: () => void;
+  escapeEnabled?: boolean;
 }
 
 export function ScanDriveModal({
@@ -19,10 +20,23 @@ export function ScanDriveModal({
   onScanFilesInput,
   onDropFiles,
   onRunSampleScan,
+  escapeEnabled = true,
 }: ScanDriveModalProps) {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (!open || !escapeEnabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, escapeEnabled, onClose]);
 
   if (!open) return null;
 

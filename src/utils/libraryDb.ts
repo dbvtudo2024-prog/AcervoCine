@@ -6,6 +6,57 @@ const DB_VERSION = 1;
 const STORE_MOVIES = 'movies';
 const STORE_DRIVES = 'drives';
 const STORE_HANDLES = 'handles';
+const PROGRESS_STORAGE_KEY = 'acervocine_playback_progress_v1';
+
+export interface StoredPlaybackProgress {
+  positionSeconds: number;
+  durationSeconds: number;
+  lastPlayedAt: number;
+  watched?: boolean;
+}
+
+export function getStoredPlaybackProgressMap(): Record<string, StoredPlaybackProgress> {
+  try {
+    const raw = localStorage.getItem(PROGRESS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, StoredPlaybackProgress>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePlaybackProgressSnapshot(
+  movieId: string,
+  positionSeconds: number,
+  durationSeconds: number,
+  watched?: boolean
+): void {
+  try {
+    const map = getStoredPlaybackProgressMap();
+    map[movieId] = {
+      positionSeconds: Math.max(0, positionSeconds),
+      durationSeconds: Math.max(0, durationSeconds),
+      lastPlayedAt: Date.now(),
+      watched,
+    };
+    localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export function clearPlaybackProgressSnapshot(movieId: string): void {
+  try {
+    const map = getStoredPlaybackProgressMap();
+    if (movieId in map) {
+      delete map[movieId];
+      localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage failures
+  }
+}
 
 // Ephemeral in-memory maps for File objects during the active session
 const sessionFileMap = new Map<string, File>();
@@ -445,6 +496,11 @@ export async function getPlayableFile(
 export async function clearAllData(): Promise<void> {
   sessionFileMap.clear();
   sessionSubtitleMap.clear();
+  try {
+    localStorage.removeItem(PROGRESS_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_MOVIES, STORE_DRIVES, STORE_HANDLES], 'readwrite');

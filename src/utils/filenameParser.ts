@@ -443,3 +443,23 @@ export function detectFranchise(input: {
   return null;
 }
 
+export function formatPlaybackTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function getPlaybackProgressPct(
+  positionSeconds?: number,
+  durationSeconds?: number
+): number {
+  if (!positionSeconds || positionSeconds < 2 || !durationSeconds || durationSeconds <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.max(2, Math.round((positionSeconds / durationSeconds) * 100)));
+}

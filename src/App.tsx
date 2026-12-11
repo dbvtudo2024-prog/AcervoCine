@@ -46,11 +46,15 @@ import {
 import {
   detectFranchise,
   formatBytes,
+  formatEpisodeCode,
+  formatPlaybackTime,
   formatRuntime,
+  getPlaybackProgressPct,
   makeSeriesKey,
   parseMovieFilename,
 } from './utils/filenameParser';
 import {
+  clearPlaybackProgressSnapshot,
   deleteDrive,
   deleteMovie,
   deleteMoviesBatch,
@@ -59,12 +63,14 @@ import {
   getDirectoryHandle,
   getPlayableFile,
   getPlayableSubtitles,
+  getStoredPlaybackProgressMap,
   normalizeRelativePathForDrive,
   saveDirectoryHandle,
   saveDrive,
   saveFileHandle,
   saveMovie,
   saveMoviesBatch,
+  savePlaybackProgressSnapshot,
   saveSubtitleHandles,
   setSessionFile,
   setSessionSubtitles,
@@ -350,6 +356,9 @@ function mergeDuplicateMoviePair(existing: MovieEntry, incoming: MovieEntry): Mo
           ? existing
           : incoming;
 
+  const latestPlayed =
+    (existing.lastPlayedAt ?? 0) >= (incoming.lastPlayedAt ?? 0) ? existing : incoming;
+
   return {
     ...metaPrimary,
     id: locationSource.id,
@@ -373,6 +382,9 @@ function mergeDuplicateMoviePair(existing: MovieEntry, incoming: MovieEntry): Mo
     userRating: Math.max(existing.userRating, incoming.userRating),
     notes: existing.notes.trim() ? existing.notes : incoming.notes,
     addedAt: Math.min(existing.addedAt, incoming.addedAt),
+    playbackPositionSeconds: latestPlayed.playbackPositionSeconds,
+    playbackDurationSeconds: latestPlayed.playbackDurationSeconds,
+    lastPlayedAt: latestPlayed.lastPlayedAt,
   };
 }
 
@@ -766,14 +778,26 @@ export default function App() {
       .then(async ([loadedItems, loadedDrives]) => {
         if (!active) return;
 
+        const progressMap = getStoredPlaybackProgressMap();
         const migratedList: MovieEntry[] = [];
         const changedEntries: MovieEntry[] = [];
         const pendingStartupCatalog: MovieEntry[] = [];
 
         for (const raw of loadedItems) {
-          const { entry, migrated, needsPtRefresh } = migrateEntry(raw);
+          const { entry: baseEntry, migrated, needsPtRefresh } = migrateEntry(raw);
+          const snap = progressMap[baseEntry.id];
+          const snapNewer = Boolean(snap && snap.lastPlayedAt > (baseEntry.lastPlayedAt ?? 0));
+          const entry: MovieEntry = snapNewer
+            ? {
+                ...baseEntry,
+                playbackPositionSeconds: snap.positionSeconds,
+                playbackDurationSeconds: snap.durationSeconds,
+                lastPlayedAt: snap.lastPlayedAt,
+                watched: baseEntry.watched || Boolean(snap.watched),
+              }
+            : baseEntry;
           migratedList.push(entry);
-          if (migrated) {
+          if (migrated || snapNewer) {
             changedEntries.push(entry);
           }
           if (entry.catalogStatus === 'pending' || needsPtRefresh) {
@@ -1082,6 +1106,9 @@ export default function App() {
                   favorite: replacedOld.favorite,
                   userRating: replacedOld.userRating,
                   notes: replacedOld.notes,
+                  playbackPositionSeconds: replacedOld.playbackPositionSeconds,
+                  playbackDurationSeconds: replacedOld.playbackDurationSeconds,
+                  lastPlayedAt: replacedOld.lastPlayedAt,
                 };
               }
             }
@@ -1449,6 +1476,22 @@ export default function App() {
     await handleScanDirectoryHandle();
   };
 
+  const handlePrimaryScanButton = () => {
+    const realDrives = [...drivesRef.current]
+      .filter((d) => d.kind !== 'sample-list')
+      .sort((a, b) => b.lastScannedAt - a.lastScannedAt);
+    const lastDrive = realDrives[0];
+    if (!lastDrive) {
+      setScanModalOpen(true);
+      return;
+    }
+    if (lastDrive.kind === 'directory-handle') {
+      void handleRescanDrive(lastDrive);
+      return;
+    }
+    void handleScanDirectoryHandle();
+  };
+
   const handleScanFolderInput = async (fileList: FileList) => {
     setScanningLabel('Lendo pasta selecionada...');
     const { driveId, driveName, files } = scanFileList(fileList);
@@ -1655,22 +1698,72 @@ export default function App() {
     showNotice('info', `"${updated.title}" movido para a seção de Filmes.`);
   };
 
+  const handleProgressUpdate = useCallback(
+    (
+      movieId: string,
+      positionSeconds: number,
+      durationSeconds: number,
+      markWatched?: boolean
+    ) => {
+      const now = Date.now();
+      const cleared = positionSeconds <= 0 && !markWatched;
+      if (cleared) {
+        clearPlaybackProgressSnapshot(movieId);
+      } else {
+        savePlaybackProgressSnapshot(movieId, positionSeconds, durationSeconds, markWatched);
+      }
+
+      const existing = itemsRef.current.find((m) => m.id === movieId);
+      if (!existing) return;
+
+      const updated: MovieEntry = {
+        ...existing,
+        playbackPositionSeconds: cleared || markWatched ? 0 : positionSeconds,
+        playbackDurationSeconds: durationSeconds > 0 ? durationSeconds : existing.playbackDurationSeconds,
+        lastPlayedAt: cleared ? undefined : now,
+        watched: markWatched ? true : existing.watched,
+      };
+
+      const nextList = itemsRef.current.map((m) => (m.id === movieId ? updated : m));
+      itemsRef.current = nextList;
+      setItems(nextList);
+      void saveMovie(updated);
+    },
+    []
+  );
+
+  const handleDismissContinueWatching = useCallback((movieId: string) => {
+    clearPlaybackProgressSnapshot(movieId);
+    const existing = itemsRef.current.find((m) => m.id === movieId);
+    if (!existing) return;
+    const updated: MovieEntry = {
+      ...existing,
+      playbackPositionSeconds: 0,
+      lastPlayedAt: undefined,
+    };
+    const nextList = itemsRef.current.map((m) => (m.id === movieId ? updated : m));
+    itemsRef.current = nextList;
+    setItems(nextList);
+    void saveMovie(updated);
+  }, []);
+
   const handlePlayMedia = async (entry: MovieEntry) => {
     primeAudioContext();
+    const latestEntry = itemsRef.current.find((m) => m.id === entry.id) ?? entry;
     const [file, subs] = await Promise.all([
       getPlayableFile(
-        entry.id,
-        entry.driveId,
-        entry.relativePath,
-        entry.driveName,
-        entry.fileName,
-        entry.fileSizeBytes
+        latestEntry.id,
+        latestEntry.driveId,
+        latestEntry.relativePath,
+        latestEntry.driveName,
+        latestEntry.fileName,
+        latestEntry.fileSizeBytes
       ),
-      getPlayableSubtitles(entry.id, entry.driveId, entry.relativePath),
+      getPlayableSubtitles(latestEntry.id, latestEntry.driveId, latestEntry.relativePath),
     ]);
     setPlayerSubtitles(subs);
     setPlayerFile(file);
-    setPlayerMovie(entry);
+    setPlayerMovie(latestEntry);
   };
 
   const handleRecatalogPending = async () => {
@@ -1957,7 +2050,44 @@ export default function App() {
     }
   }, [selectedDriveId, drives, selectedGenre, navFilter]);
 
+  const continueWatchingItems = useMemo(() => {
+    if (searchTerm.trim() || selectedGenre || selectedDriveId) return [];
+    if (navFilter === 'favorites' || navFilter === 'pending') return [];
+
+    return items
+      .filter((m) => {
+        if ((m.playbackPositionSeconds ?? 0) < 2 || m.watched) return false;
+        if (navFilter === 'dc' && m.franchise !== 'dc') return false;
+        if (navFilter === 'marvel' && m.franchise !== 'marvel') return false;
+        if (navFilter === 'series' && m.mediaType !== 'series') return false;
+        return true;
+      })
+      .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))
+      .slice(0, 12);
+  }, [items, searchTerm, selectedGenre, selectedDriveId, navFilter]);
+
   const totalVisibleCount = filteredMovies.length + filteredSeries.length;
+  const hasSavedRealDrive = drives.some((d) => d.kind !== 'sample-list');
+
+  useEffect(() => {
+    if (playerMovie) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (quickRenameTarget) {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickRenameTarget(null);
+        return;
+      }
+      if (sidebarOpen && !scanModalOpen && !selectedMovie && !selectedSeries) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [playerMovie, quickRenameTarget, sidebarOpen, scanModalOpen, selectedMovie, selectedSeries]);
 
   return (
     <div
@@ -2362,8 +2492,14 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => setScanModalOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs sm:text-sm transition-colors whitespace-nowrap"
+              onClick={handlePrimaryScanButton}
+              disabled={Boolean(scanningLabel)}
+              title={
+                hasSavedRealDrive
+                  ? 'Reescanear o último local salvo'
+                  : 'Escolher pasta ou HD para escanear'
+              }
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs sm:text-sm transition-colors whitespace-nowrap disabled:opacity-60"
             >
               <FolderPlus className="h-4 w-4" />
               Escanear HD
@@ -2591,6 +2727,112 @@ export default function App() {
             </div>
           ) : (
             <>
+              {/* CONTINUE WATCHING SECTION */}
+              {continueWatchingItems.length > 0 && (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between border-b border-white/[0.07] pb-2.5">
+                    <h2 className="font-display text-base font-semibold text-white">
+                      Continuar assistindo
+                    </h2>
+                    <span className="font-mono text-xs tabular-nums text-slate-500">
+                      {continueWatchingItems.length}{' '}
+                      {continueWatchingItems.length === 1 ? 'título' : 'títulos'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
+                    {continueWatchingItems.map((entry) => {
+                      const pct = getPlaybackProgressPct(
+                        entry.playbackPositionSeconds,
+                        entry.playbackDurationSeconds
+                      );
+                      const isSeriesEp = entry.mediaType === 'series';
+                      const epLabel = isSeriesEp
+                        ? formatEpisodeCode(entry.seasonNumber, entry.episodeNumber)
+                        : null;
+
+                      return (
+                        <article key={`cw-${entry.id}`} className="group flex flex-col">
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() => handlePlayMedia(entry)}
+                              className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                            >
+                              <PosterArtwork
+                                posterUrl={entry.posterUrl}
+                                title={entry.title}
+                                year={entry.year}
+                                extension={epLabel || entry.extension}
+                                status={entry.catalogStatus}
+                                className="aspect-[2/3] w-full rounded-lg"
+                              />
+                              {pct > 0 && (
+                                <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
+                                  <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+                                </div>
+                              )}
+                            </button>
+
+                            <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/85 via-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                              <div className="flex items-center justify-end pointer-events-auto">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDismissContinueWatching(entry.id);
+                                  }}
+                                  title="Remover de Continuar assistindo"
+                                  className="p-1.5 rounded-md bg-black/65 text-slate-300 hover:text-white hover:bg-black/85 backdrop-blur-sm transition-colors"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                              <div className="pointer-events-auto">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handlePlayMedia(entry);
+                                  }}
+                                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                >
+                                  <Play className="h-3 w-3 fill-current" />
+                                  Continuar ({formatPlaybackTime(entry.playbackPositionSeconds ?? 0)})
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isSeriesEp && entry.seriesKey) {
+                                setSelectedSeriesKey(entry.seriesKey);
+                              } else {
+                                setSelectedMovieId(entry.id);
+                              }
+                            }}
+                            className="mt-2.5 w-full text-left focus-visible:outline-none"
+                          >
+                            <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors">
+                              {entry.title}
+                            </h3>
+                            <div className="mt-0.5 text-xs text-amber-400/90 tabular-nums truncate">
+                              {epLabel ? `${epLabel} · ` : ''}
+                              Parou em {formatPlaybackTime(entry.playbackPositionSeconds ?? 0)}
+                              {entry.playbackDurationSeconds
+                                ? ` / ${formatPlaybackTime(entry.playbackDurationSeconds)}`
+                                : ''}
+                            </div>
+                          </button>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
               {/* SERIES SECTION */}
               {filteredSeries.length > 0 && (
                 <section className="space-y-4">
@@ -2607,80 +2849,117 @@ export default function App() {
 
                   {viewMode === 'grid' ? (
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
-                      {filteredSeries.map((series) => (
-                        <article key={series.seriesKey} className="group flex flex-col">
-                          <div className="relative">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedSeriesKey(series.seriesKey)}
-                              className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                            >
-                              <PosterArtwork
-                                posterUrl={series.posterUrl}
-                                title={series.title}
-                                year={series.year}
-                                extension="SÉRIE"
-                                status={series.catalogStatus}
-                                className="aspect-[2/3] w-full rounded-lg"
-                              />
-                            </button>
+                      {filteredSeries.map((series) => {
+                        const inProgressEp = series.episodes
+                          .filter((ep) => (ep.playbackPositionSeconds ?? 0) >= 2 && !ep.watched)
+                          .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))[0];
+                        const seriesPct = inProgressEp
+                          ? getPlaybackProgressPct(
+                              inProgressEp.playbackPositionSeconds,
+                              inProgressEp.playbackDurationSeconds
+                            )
+                          : 0;
 
-                            <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
-                              <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setQuickRenameDraft(series.title);
-                                    setQuickRenameTarget({
-                                      kind: 'series',
-                                      idOrKey: series.seriesKey,
-                                      currentTitle: series.title,
-                                    });
-                                  }}
-                                  title="Editar nome da série"
-                                  className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
-                                >
-                                  <Edit3 className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleUpdateSeriesFields(series.seriesKey, {
-                                      favorite: !series.favorite,
-                                    });
-                                  }}
-                                  title={
-                                    series.favorite ? 'Remover dos favoritos' : 'Favoritar série'
-                                  }
-                                  className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
-                                    series.favorite
-                                      ? 'bg-amber-500 text-slate-950'
-                                      : 'bg-black/60 text-white hover:bg-black/80'
-                                  }`}
-                                >
-                                  <Heart
-                                    className={`h-3.5 w-3.5 ${series.favorite ? 'fill-current' : ''}`}
-                                  />
-                                </button>
-                              </div>
+                        return (
+                          <article key={series.seriesKey} className="group flex flex-col">
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSeriesKey(series.seriesKey)}
+                                className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                              >
+                                <PosterArtwork
+                                  posterUrl={series.posterUrl}
+                                  title={series.title}
+                                  year={series.year}
+                                  extension="SÉRIE"
+                                  status={series.catalogStatus}
+                                  className="aspect-[2/3] w-full rounded-lg"
+                                />
+                                {seriesPct > 0 && (
+                                  <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
+                                    <div
+                                      className="h-full bg-amber-400"
+                                      style={{ width: `${seriesPct}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </button>
 
-                              <div className="pointer-events-auto">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedSeriesKey(series.seriesKey);
-                                  }}
-                                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
-                                >
-                                  <List className="h-3.5 w-3.5" />
-                                  Ver Episódios
-                                </button>
+                              <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                                <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setQuickRenameDraft(series.title);
+                                      setQuickRenameTarget({
+                                        kind: 'series',
+                                        idOrKey: series.seriesKey,
+                                        currentTitle: series.title,
+                                      });
+                                    }}
+                                    title="Editar nome da série"
+                                    className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleUpdateSeriesFields(series.seriesKey, {
+                                        favorite: !series.favorite,
+                                      });
+                                    }}
+                                    title={
+                                      series.favorite ? 'Remover dos favoritos' : 'Favoritar série'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      series.favorite
+                                        ? 'bg-amber-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Heart
+                                      className={`h-3.5 w-3.5 ${series.favorite ? 'fill-current' : ''}`}
+                                    />
+                                  </button>
+                                </div>
+
+                                <div className="pointer-events-auto">
+                                  {inProgressEp ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handlePlayMedia(inProgressEp);
+                                      }}
+                                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                    >
+                                      <Play className="h-3 w-3 fill-current" />
+                                      Continuar{' '}
+                                      {formatEpisodeCode(
+                                        inProgressEp.seasonNumber,
+                                        inProgressEp.episodeNumber
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedSeriesKey(series.seriesKey);
+                                      }}
+                                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                    >
+                                      <List className="h-3.5 w-3.5" />
+                                      Ver Episódios
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             </div>
-                          </div>
 
                           <button
                             type="button"
@@ -2701,7 +2980,8 @@ export default function App() {
                             </div>
                           </button>
                         </article>
-                      ))}
+                      );
+                    })}
                     </div>
                   ) : (
                     <div className="rounded-xl border border-white/[0.08] bg-[#11141B] overflow-x-auto">
@@ -2812,126 +3092,148 @@ export default function App() {
 
                   {viewMode === 'grid' ? (
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
-                      {filteredMovies.map((movie) => (
-                        <article key={movie.id} className="group flex flex-col">
-                          <div className="relative">
+                      {filteredMovies.map((movie) => {
+                        const moviePct = getPlaybackProgressPct(
+                          movie.playbackPositionSeconds,
+                          movie.playbackDurationSeconds
+                        );
+                        return (
+                          <article key={movie.id} className="group flex flex-col">
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedMovieId(movie.id)}
+                                className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                              >
+                                <PosterArtwork
+                                  posterUrl={movie.posterUrl}
+                                  title={movie.title}
+                                  year={movie.year}
+                                  extension={movie.extension}
+                                  status={movie.catalogStatus}
+                                  className="aspect-[2/3] w-full rounded-lg"
+                                />
+                                {moviePct > 0 && (
+                                  <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
+                                    <div
+                                      className="h-full bg-amber-400"
+                                      style={{ width: `${moviePct}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </button>
+
+                              <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                                <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setQuickRenameDraft(movie.title);
+                                      setQuickRenameTarget({
+                                        kind: 'movie',
+                                        idOrKey: movie.id,
+                                        currentTitle: movie.title,
+                                      });
+                                    }}
+                                    title="Editar nome do filme"
+                                    className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleUpdateEntry({ ...movie, watched: !movie.watched });
+                                    }}
+                                    title={
+                                      movie.watched
+                                        ? 'Marcar como não assistido'
+                                        : 'Marcar como assistido'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      movie.watched
+                                        ? 'bg-emerald-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleUpdateEntry({ ...movie, favorite: !movie.favorite });
+                                    }}
+                                    title={
+                                      movie.favorite
+                                        ? 'Remover dos favoritos'
+                                        : 'Adicionar aos favoritos'
+                                    }
+                                    className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
+                                      movie.favorite
+                                        ? 'bg-amber-500 text-slate-950'
+                                        : 'bg-black/60 text-white hover:bg-black/80'
+                                    }`}
+                                  >
+                                    <Heart
+                                      className={`h-3.5 w-3.5 ${movie.favorite ? 'fill-current' : ''}`}
+                                    />
+                                  </button>
+                                </div>
+
+                                <div className="pointer-events-auto flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handlePlayMedia(movie);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
+                                  >
+                                    <Play className="h-3 w-3 fill-current" />
+                                    {movie.playbackPositionSeconds &&
+                                    movie.playbackPositionSeconds >= 2
+                                      ? `Continuar (${formatPlaybackTime(
+                                          movie.playbackPositionSeconds
+                                        )})`
+                                      : 'Assistir'}
+                                  </button>
+                                  {movie.userRating > 0 && (
+                                    <span className="inline-flex items-center gap-1 text-xs font-mono text-amber-300">
+                                      <Star className="h-3 w-3 fill-current" />
+                                      {movie.userRating}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
                             <button
                               type="button"
                               onClick={() => setSelectedMovieId(movie.id)}
-                              className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                              className="mt-2.5 w-full text-left focus-visible:outline-none"
                             >
-                              <PosterArtwork
-                                posterUrl={movie.posterUrl}
-                                title={movie.title}
-                                year={movie.year}
-                                extension={movie.extension}
-                                status={movie.catalogStatus}
-                                className="aspect-[2/3] w-full rounded-lg"
-                              />
+                              <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors">
+                                {movie.title}
+                              </h3>
+                              <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
+                                {movie.playbackPositionSeconds &&
+                                movie.playbackPositionSeconds >= 2
+                                  ? `Parou em ${formatPlaybackTime(movie.playbackPositionSeconds)}`
+                                  : [
+                                      movie.year,
+                                      movie.resolution || movie.extension,
+                                      formatBytes(movie.fileSizeBytes),
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                              </div>
                             </button>
-
-                            <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
-                              <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setQuickRenameDraft(movie.title);
-                                    setQuickRenameTarget({
-                                      kind: 'movie',
-                                      idOrKey: movie.id,
-                                      currentTitle: movie.title,
-                                    });
-                                  }}
-                                  title="Editar nome do filme"
-                                  className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
-                                >
-                                  <Edit3 className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleUpdateEntry({ ...movie, watched: !movie.watched });
-                                  }}
-                                  title={
-                                    movie.watched
-                                      ? 'Marcar como não assistido'
-                                      : 'Marcar como assistido'
-                                  }
-                                  className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
-                                    movie.watched
-                                      ? 'bg-emerald-500 text-slate-950'
-                                      : 'bg-black/60 text-white hover:bg-black/80'
-                                  }`}
-                                >
-                                  <Check className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleUpdateEntry({ ...movie, favorite: !movie.favorite });
-                                  }}
-                                  title={
-                                    movie.favorite
-                                      ? 'Remover dos favoritos'
-                                      : 'Adicionar aos favoritos'
-                                  }
-                                  className={`p-1.5 rounded-md backdrop-blur-sm transition-colors ${
-                                    movie.favorite
-                                      ? 'bg-amber-500 text-slate-950'
-                                      : 'bg-black/60 text-white hover:bg-black/80'
-                                  }`}
-                                >
-                                  <Heart
-                                    className={`h-3.5 w-3.5 ${movie.favorite ? 'fill-current' : ''}`}
-                                  />
-                                </button>
-                              </div>
-
-                              <div className="pointer-events-auto flex items-center justify-between gap-2">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handlePlayMedia(movie);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors"
-                                >
-                                  <Play className="h-3 w-3 fill-current" />
-                                  Assistir
-                                </button>
-                                {movie.userRating > 0 && (
-                                  <span className="inline-flex items-center gap-1 text-xs font-mono text-amber-300">
-                                    <Star className="h-3 w-3 fill-current" />
-                                    {movie.userRating}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => setSelectedMovieId(movie.id)}
-                            className="mt-2.5 w-full text-left focus-visible:outline-none"
-                          >
-                            <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors">
-                              {movie.title}
-                            </h3>
-                            <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
-                              {[
-                                movie.year,
-                                movie.resolution || movie.extension,
-                                formatBytes(movie.fileSizeBytes),
-                              ]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </div>
-                          </button>
-                        </article>
-                      ))}
+                          </article>
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="rounded-xl border border-white/[0.08] bg-[#11141B] overflow-x-auto">
@@ -3021,7 +3323,12 @@ export default function App() {
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-amber-500 hover:text-slate-950 text-xs font-medium text-slate-200 transition-colors"
                                   >
                                     <Play className="h-3 w-3 fill-current" />
-                                    Assistir
+                                    {movie.playbackPositionSeconds &&
+                                    movie.playbackPositionSeconds >= 2
+                                      ? `Continuar (${formatPlaybackTime(
+                                          movie.playbackPositionSeconds
+                                        )})`
+                                      : 'Assistir'}
                                   </button>
                                 </div>
                               </td>
@@ -3105,6 +3412,7 @@ export default function App() {
         onScanFilesInput={handleScanFilesInput}
         onDropFiles={handleDropDataTransfer}
         onRunSampleScan={handleRunSampleScan}
+        escapeEnabled={!playerMovie && !quickRenameTarget}
       />
 
       <MovieDetailModal
@@ -3115,6 +3423,7 @@ export default function App() {
         onDeleteMovie={handleDeleteEntry}
         onPlayMovie={handlePlayMedia}
         onApplyCandidate={handleApplyMovieCandidate}
+        escapeEnabled={!playerMovie && !quickRenameTarget && !scanModalOpen}
         onConvertToSeries={(converted) => {
           setNavFilter('series');
           if (converted.seriesKey) {
@@ -3134,6 +3443,7 @@ export default function App() {
         onApplySeriesCandidate={handleApplySeriesCandidate}
         onUpdateSeriesFields={handleUpdateSeriesFields}
         onConvertEpisodeToMovie={handleConvertEpisodeToMovie}
+        escapeEnabled={!playerMovie && !quickRenameTarget && !scanModalOpen && !selectedMovie}
       />
 
       <VideoPlayerModal
@@ -3145,6 +3455,7 @@ export default function App() {
           setPlayerFile(null);
           setPlayerSubtitles([]);
         }}
+        onProgressUpdate={handleProgressUpdate}
         onSelectLocalFile={(movieId, file) => {
           const targetMovie = itemsRef.current.find((m) => m.id === movieId) ?? playerMovie;
           setSessionFile(

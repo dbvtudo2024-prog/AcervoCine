@@ -64,6 +64,12 @@ interface VideoPlayerModalProps {
   onClose: () => void;
   onSelectLocalFile?: (movieId: string, file: File) => void;
   onReconnectFolder?: () => void;
+  onProgressUpdate?: (
+    movieId: string,
+    positionSeconds: number,
+    durationSeconds: number,
+    markWatched?: boolean
+  ) => void;
 }
 
 const VOLUME_STORAGE_KEY = 'acervocine_player_volume';
@@ -94,6 +100,17 @@ function formatVideoTime(seconds: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+function detectOperaBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  if (/\b(OPR|Opera)\b/i.test(navigator.userAgent)) return true;
+  const uaData = (
+    navigator as unknown as {
+      userAgentData?: { brands?: Array<{ brand: string }> };
+    }
+  ).userAgentData;
+  return Boolean(uaData?.brands?.some((b) => /opera/i.test(b.brand)));
+}
+
 export function VideoPlayerModal({
   movie,
   videoFile,
@@ -101,6 +118,7 @@ export function VideoPlayerModal({
   onClose,
   onSelectLocalFile,
   onReconnectFolder,
+  onProgressUpdate,
 }: VideoPlayerModalProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState(false);
@@ -135,6 +153,7 @@ export function VideoPlayerModal({
   const [pipContainer, setPipContainer] = useState<HTMLDivElement | null>(null);
   const [pipMaximized, setPipMaximized] = useState(false);
   const [isNativePip, setIsNativePip] = useState(false);
+  const [resumedBannerTime, setResumedBannerTime] = useState<number | null>(null);
 
   const videoRef = useRef<VideoElementWithAudioTracks | null>(null);
   const playerStageRef = useRef<HTMLDivElement>(null);
@@ -151,9 +170,16 @@ export function VideoPlayerModal({
   const pipPrevBoundsRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const pendingFullscreenRef = useRef(false);
   const clickTimerRef = useRef<number | null>(null);
+  const appliedInitialResumeRef = useRef<string | null>(null);
+  const lastSavedProgressRef = useRef<{ movieId: string; pos: number; at: number } | null>(null);
+  const lastFullscreenExitAtRef = useRef(0);
+  const onProgressUpdateRef = useRef(onProgressUpdate);
+  const currentMovieRef = useRef(movie);
 
   engineVolumeRef.current = engineVolume;
   engineMutedRef.current = engineMuted;
+  onProgressUpdateRef.current = onProgressUpdate;
+  currentMovieRef.current = movie;
 
   const scheduleHideControls = useCallback(() => {
     if (hideControlsTimerRef.current !== null) {
@@ -186,6 +212,65 @@ export function VideoPlayerModal({
     subtitleUrlsRef.current = [];
   }, []);
 
+  const commitPlaybackProgress = useCallback(
+    (force = false, markWatchedOverride?: boolean) => {
+      const m = currentMovieRef.current;
+      const v = videoRef.current;
+      if (!m || !v) return;
+      const pos = v.currentTime;
+      const dur = v.duration;
+      if (!Number.isFinite(pos) || !Number.isFinite(dur) || dur <= 0) return;
+
+      const isNearEnd = dur > 30 ? pos / dur >= 0.94 || dur - pos <= 45 : pos / dur >= 0.96;
+      const shouldMarkWatched = Boolean(markWatchedOverride || isNearEnd);
+
+      // Avoid overwriting a saved timestamp with 0 before initial resume seek finishes
+      if (!shouldMarkWatched && pos < 2) return;
+
+      const last = lastSavedProgressRef.current;
+      const now = Date.now();
+      if (
+        !force &&
+        !shouldMarkWatched &&
+        last &&
+        last.movieId === m.id &&
+        Math.abs(pos - last.pos) < 3 &&
+        now - last.at < 4000
+      ) {
+        return;
+      }
+
+      lastSavedProgressRef.current = { movieId: m.id, pos, at: now };
+      onProgressUpdateRef.current?.(m.id, shouldMarkWatched ? 0 : pos, dur, shouldMarkWatched);
+    },
+    []
+  );
+
+  const handleRequestClose = useCallback(() => {
+    commitPlaybackProgress(true);
+    onClose();
+  }, [commitPlaybackProgress, onClose]);
+
+  useEffect(() => {
+    if (!movie) return;
+    const onUnload = () => {
+      commitPlaybackProgress(true);
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      commitPlaybackProgress(true);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [movie?.id, commitPlaybackProgress]);
+
+  useEffect(() => {
+    if (resumedBannerTime === null) return;
+    const t = window.setTimeout(() => setResumedBannerTime(null), 6500);
+    return () => window.clearTimeout(t);
+  }, [resumedBannerTime]);
+
   useEffect(() => {
     setPlaybackError(false);
     setPlaybackErrorDetail('');
@@ -203,7 +288,10 @@ export function VideoPlayerModal({
     setCurrentTime(0);
     setDuration(0);
     setControlsVisible(true);
+    setResumedBannerTime(null);
     autoSelectedPtRef.current = false;
+    appliedInitialResumeRef.current = null;
+    lastSavedProgressRef.current = null;
 
     if (!videoFile) {
       setObjectUrl(null);
@@ -323,7 +411,11 @@ export function VideoPlayerModal({
   useEffect(() => {
     const onFullscreenChange = () => {
       const pipFs = pipWindow?.document?.fullscreenElement;
-      setIsFullscreen(Boolean(document.fullscreenElement || pipFs));
+      const active = Boolean(document.fullscreenElement || pipFs);
+      if (!active) {
+        lastFullscreenExitAtRef.current = Date.now();
+      }
+      setIsFullscreen(active);
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     pipWindow?.document?.addEventListener('fullscreenchange', onFullscreenChange);
@@ -742,6 +834,7 @@ export function VideoPlayerModal({
       return;
     }
 
+    const isOpera = detectOperaBrowser();
     const docPip = (
       window as unknown as {
         documentPictureInPicture?: {
@@ -750,7 +843,9 @@ export function VideoPlayerModal({
       }
     ).documentPictureInPicture;
 
-    if (docPip && window.self === window.top) {
+    // Opera / Opera GX can crash & restart when calling documentPictureInPicture.requestWindow;
+    // use native Picture-in-Picture directly on Opera browsers.
+    if (docPip && !isOpera && window.self === window.top) {
       try {
         savedResumeRef.current = {
           time: v.currentTime || 0,
@@ -804,6 +899,17 @@ export function VideoPlayerModal({
 
     if (document.pictureInPictureEnabled && typeof v.requestPictureInPicture === 'function') {
       try {
+        v.disablePictureInPicture = false;
+        if (v.readyState < 1) {
+          await new Promise<void>((resolve) => {
+            const onReady = () => {
+              v.removeEventListener('loadedmetadata', onReady);
+              resolve();
+            };
+            v.addEventListener('loadedmetadata', onReady, { once: true });
+            window.setTimeout(onReady, 800);
+          });
+        }
         await v.requestPictureInPicture();
       } catch {
         // Ignore if PiP is blocked by browser
@@ -812,8 +918,26 @@ export function VideoPlayerModal({
   }, [pipWindow, computedHeaderTitle]);
 
   useEffect(() => {
-    if (!movie || !useMediabunnyEngine || playbackError) return;
+    if (!movie) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const inFs = Boolean(
+          document.fullscreenElement || pipWindow?.document?.fullscreenElement
+        );
+        if (inFs || Date.now() - lastFullscreenExitAtRef.current < 300) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (pipWindow && e.view === pipWindow) {
+          void handleToggleFloatingWindow();
+        } else {
+          handleRequestClose();
+        }
+        return;
+      }
+
+      if (!useMediabunnyEngine || playbackError) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -835,7 +959,7 @@ export function VideoPlayerModal({
         handleToggleEngineMute();
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
-        handleToggleFullscreen();
+        void handleToggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -849,6 +973,8 @@ export function VideoPlayerModal({
     useMediabunnyEngine,
     playbackError,
     pipWindow,
+    handleRequestClose,
+    handleToggleFloatingWindow,
     handleTogglePlayPause,
     handleSeekBy,
     handleToggleEngineMute,
@@ -894,10 +1020,11 @@ export function VideoPlayerModal({
 
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
   const isFloatingActive = Boolean(pipWindow || isNativePip);
+  const isOperaBrowser = detectOperaBrowser();
   const canUsePip =
     typeof window !== 'undefined' &&
     Boolean(
-      ('documentPictureInPicture' in window && window.self === window.top) ||
+      (!isOperaBrowser && 'documentPictureInPicture' in window && window.self === window.top) ||
         (typeof document !== 'undefined' && document.pictureInPictureEnabled)
     );
 
@@ -959,13 +1086,16 @@ export function VideoPlayerModal({
               if (!useMediabunnyEngine && e.currentTarget.muted) {
                 e.currentTarget.muted = false;
               }
+              const vidDur = e.currentTarget.duration;
               const resume = savedResumeRef.current;
+              const resumeKey = movie && objectUrl ? `${movie.id}::${objectUrl}` : null;
               if (resume) {
                 savedResumeRef.current = null;
-                if (resume.time > 0.25 && Number.isFinite(e.currentTarget.duration)) {
+                if (resumeKey) appliedInitialResumeRef.current = resumeKey;
+                if (resume.time > 0.25 && Number.isFinite(vidDur)) {
                   e.currentTarget.currentTime = Math.min(
                     resume.time,
-                    Math.max(0, e.currentTarget.duration - 0.1)
+                    Math.max(0, vidDur - 0.1)
                   );
                 }
                 if (resume.shouldPlay) {
@@ -973,12 +1103,34 @@ export function VideoPlayerModal({
                 } else {
                   e.currentTarget.pause();
                 }
+              } else if (resumeKey && appliedInitialResumeRef.current !== resumeKey) {
+                appliedInitialResumeRef.current = resumeKey;
+                const savedPos = movie?.playbackPositionSeconds ?? 0;
+                if (
+                  savedPos >= 2 &&
+                  Number.isFinite(vidDur) &&
+                  vidDur > 10 &&
+                  savedPos < vidDur - 5
+                ) {
+                  e.currentTarget.currentTime = savedPos;
+                  setCurrentTime(savedPos);
+                  setResumedBannerTime(savedPos);
+                }
               }
               syncAudioTracks();
-              setDuration(e.currentTarget.duration || 0);
+              setDuration(vidDur || 0);
             }}
             onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
+            onTimeUpdate={(e) => {
+              setCurrentTime(e.currentTarget.currentTime || 0);
+              commitPlaybackProgress(false);
+            }}
+            onSeeked={() => {
+              commitPlaybackProgress(true);
+            }}
+            onEnded={() => {
+              commitPlaybackProgress(true, true);
+            }}
             onPlay={() => {
               setIsPlaying(true);
               scheduleHideControls();
@@ -986,6 +1138,7 @@ export function VideoPlayerModal({
             onPause={() => {
               setIsPlaying(false);
               setControlsVisible(true);
+              commitPlaybackProgress(true);
             }}
             onError={() => {
               const videoCodec = embeddedTracks.find((t) => t.kind === 'video')?.codecId || '';
@@ -1026,6 +1179,36 @@ export function VideoPlayerModal({
               />
             ))}
           </video>
+
+          {/* Resume from where user left off toast */}
+          {resumedBannerTime !== null && !isNativePip && (
+            <div
+              className="absolute top-3 left-3 z-20 flex items-center gap-2.5 rounded-lg bg-[#0F1218]/90 border border-amber-400/35 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur-sm"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span>
+                Retomando de{' '}
+                <strong className="font-mono text-amber-300">
+                  {formatVideoTime(resumedBannerTime)}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const v = videoRef.current;
+                  if (v) {
+                    v.currentTime = 0;
+                    setCurrentTime(0);
+                    onProgressUpdateRef.current?.(movie.id, 0, v.duration || 0, false);
+                  }
+                  setResumedBannerTime(null);
+                }}
+                className="px-2 py-0.5 rounded bg-white/[0.1] hover:bg-white/[0.2] text-[11px] font-medium text-white transition-colors"
+              >
+                Do início
+              </button>
+            </div>
+          )}
 
           {/* Clear action strip below native browser popup (e.g., Opera GX Video Popout) */}
           {!inPip && isNativePip && (
@@ -1287,7 +1470,7 @@ export function VideoPlayerModal({
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="w-full max-w-5xl max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col rounded-xl bg-[#0F1218] border border-white/[0.1] overflow-hidden shadow-2xl"
@@ -1332,7 +1515,7 @@ export function VideoPlayerModal({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
               aria-label="Fechar player"
             >
