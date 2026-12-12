@@ -3179,7 +3179,7 @@ export default function App() {
                   </div>
 
                   {viewMode === 'grid' ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 gap-y-9 pt-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 gap-y-6 pl-2">
                       {orderedMcuItems.map((entry, idx) => {
                         const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
                         const releaseBadge = entry.order.releaseNumber
@@ -3192,23 +3192,30 @@ export default function App() {
                           return (
                             <article
                               key={`mcu-missing-${rule.id}`}
-                              className="group flex flex-col opacity-75"
+                              className="group flex flex-col opacity-80"
                             >
-                              <div className="relative">
-                                <span
-                                  className={`pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md text-[10px] font-bold tracking-wider uppercase border-t border-x shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.55)] ${
-                                    isSeriesRule
-                                      ? 'bg-sky-950/85 text-sky-300/90 border-sky-400/35'
-                                      : 'bg-amber-950/85 text-amber-300/90 border-amber-400/35'
-                                  }`}
-                                >
-                                  {isSeriesRule ? (
-                                    <Tv className="h-2.5 w-2.5" />
-                                  ) : (
-                                    <Film className="h-2.5 w-2.5" />
-                                  )}
-                                  {isSeriesRule ? 'Série' : 'Filme'}
-                                </span>
+                              <div className="relative isolate">
+                                <div className="pointer-events-none absolute top-3 -left-[7px] z-30 flex flex-col items-start">
+                                  <span
+                                    className={`inline-flex items-center gap-1 pl-2.5 pr-2 py-0.5 rounded-tl-[3px] rounded-r-md text-[10px] font-bold tracking-wider uppercase border-t border-r shadow-[0_3px_8px_rgba(0,0,0,0.45)] ${
+                                      isSeriesRule
+                                        ? 'bg-sky-950/95 text-sky-200 border-sky-400/40'
+                                        : 'bg-amber-950/95 text-amber-200 border-amber-400/40'
+                                    }`}
+                                  >
+                                    {isSeriesRule ? (
+                                      <Tv className="h-2.5 w-2.5 shrink-0" />
+                                    ) : (
+                                      <Film className="h-2.5 w-2.5 shrink-0" />
+                                    )}
+                                    {isSeriesRule ? 'Série' : 'Filme'}
+                                  </span>
+                                  <span
+                                    className={`block w-0 h-0 border-t-[6px] border-l-[7px] border-l-transparent ${
+                                      isSeriesRule ? 'border-t-sky-950' : 'border-t-amber-950'
+                                    }`}
+                                  />
+                                </div>
                                 <div className="relative z-10 aspect-[2/3] w-full rounded-lg border border-dashed border-white/[0.16] bg-[#11141B] shadow-[0_6px_18px_rgba(0,0,0,0.6)] flex flex-col items-center justify-center p-4 text-center select-none">
                                   {isSeriesRule ? (
                                     <Tv className="h-8 w-8 text-slate-600 mb-2.5" />
@@ -3260,11 +3267,14 @@ export default function App() {
 
                           return (
                             <article key={`mcu-${series.seriesKey}`} className="group flex flex-col">
-                              <div className="relative">
-                                <span className="pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md bg-gradient-to-b from-sky-300 via-sky-400 to-sky-500 text-slate-950 text-[10px] font-bold tracking-wider uppercase border-t border-x border-sky-200/75 shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:-translate-y-0.5">
-                                  <Tv className="h-2.5 w-2.5" />
-                                  Série
-                                </span>
+                              <div className="relative isolate">
+                                <div className="pointer-events-none absolute top-3 -left-[7px] z-30 flex flex-col items-start transition-transform duration-200 group-hover:translate-x-0.5">
+                                  <span className="inline-flex items-center gap-1 pl-2.5 pr-2 py-0.5 rounded-tl-[3px] rounded-r-md bg-gradient-to-r from-sky-500 via-sky-400 to-sky-300 text-slate-950 text-[10px] font-extrabold tracking-wider uppercase border-t border-r border-sky-200/75 shadow-[0_3px_10px_rgba(0,0,0,0.5)]">
+                                    <Tv className="h-2.5 w-2.5 shrink-0" />
+                                    Série
+                                  </span>
+                                  <span className="block w-0 h-0 border-t-[6px] border-t-sky-800 border-l-[7px] border-l-transparent" />
+                                </div>
                                 <button
                                   type="button"
                                   onClick={() => setSelectedSeriesKey(series.seriesKey)}
@@ -3406,11 +3416,14 @@ export default function App() {
 
                         return (
                           <article key={`mcu-${movie.id}`} className="group flex flex-col">
-                            <div className="relative">
-                              <span className="pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md bg-gradient-to-b from-amber-300 via-amber-400 to-amber-500 text-slate-950 text-[10px] font-bold tracking-wider uppercase border-t border-x border-amber-200/75 shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:-translate-y-0.5">
-                                <Film className="h-2.5 w-2.5" />
-                                Filme
-                              </span>
+                            <div className="relative isolate">
+                              <div className="pointer-events-none absolute top-3 -left-[7px] z-30 flex flex-col items-start transition-transform duration-200 group-hover:translate-x-0.5">
+                                <span className="inline-flex items-center gap-1 pl-2.5 pr-2 py-0.5 rounded-tl-[3px] rounded-r-md bg-gradient-to-r from-amber-500 via-amber-400 to-amber-300 text-slate-950 text-[10px] font-extrabold tracking-wider uppercase border-t border-r border-amber-200/75 shadow-[0_3px_10px_rgba(0,0,0,0.5)]">
+                                  <Film className="h-2.5 w-2.5 shrink-0" />
+                                  Filme
+                                </span>
+                                <span className="block w-0 h-0 border-t-[6px] border-t-amber-800 border-l-[7px] border-l-transparent" />
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => setSelectedMovieId(movie.id)}
