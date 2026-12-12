@@ -77,7 +77,11 @@ import {
   setSessionFile,
   setSessionSubtitles,
 } from './utils/libraryDb';
-import { buildOrderedMcuList, type McuOrderMode } from './utils/mcuOrder';
+import {
+  buildOrderedMcuList,
+  getMcuOrderMetadata,
+  type McuOrderMode,
+} from './utils/mcuOrder';
 
 type NavFilter =
   | 'movies'
@@ -124,19 +128,20 @@ function needsCatalogEnrichment(item: {
   return hasEnglishHints || hasPtPtHints;
 }
 
-function titlesShareSignificantWords(a: string, b: string): boolean {
-  const wordsA = a
+function normalizeForSearch(value: string): string {
+  return value
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
+    .toLowerCase();
+}
+
+function titlesShareSignificantWords(a: string, b: string): boolean {
+  const wordsA = normalizeForSearch(a)
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 2);
   const wordsB = new Set(
-    b
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
+    normalizeForSearch(b)
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
       .filter((w) => w.length > 2)
@@ -277,6 +282,67 @@ function migrateEntry(raw: MovieEntry): {
   }
 
   if (
+    baseMediaType === 'series' &&
+    parsed.mediaType === 'movie'
+  ) {
+    const recoveredMovieTitle =
+      raw.catalogStatus === 'cataloged' && raw.title && !looksLikeUnparsedSeriesTitle
+        ? raw.title
+        : parsed.parsedTitle;
+    const recoveredFranchise = detectFranchise({
+      title: recoveredMovieTitle,
+      originalTitle: raw.originalTitle,
+      fileName: raw.fileName,
+      relativePath: raw.relativePath,
+      synopsis: raw.synopsis,
+      year: effectiveYear,
+      mediaType: 'movie',
+    });
+    const mcuRule =
+      recoveredFranchise === 'marvel'
+        ? getMcuOrderMetadata({
+            title: recoveredMovieTitle,
+            originalTitle: raw.originalTitle,
+            fileName: raw.fileName,
+            year: effectiveYear,
+          })
+        : null;
+    const finalRecoveredTitle =
+      mcuRule?.ruleTitle &&
+      mcuRule.ruleMediaType === 'movie' &&
+      normalizeForSearch(recoveredMovieTitle) ===
+        normalizeForSearch(raw.originalTitle || recoveredMovieTitle) &&
+      normalizeForSearch(mcuRule.ruleTitle) !== normalizeForSearch(recoveredMovieTitle)
+        ? mcuRule.ruleTitle
+        : recoveredMovieTitle;
+
+    return {
+      migrated: true,
+      needsPtRefresh: false,
+      entry: {
+        ...raw,
+        mediaType: 'movie',
+        franchise: recoveredFranchise,
+        franchiseVersion: 5,
+        ptBrVerified: true,
+        ptBrTitleVersion: 5,
+        seriesKey: null,
+        seasonNumber: null,
+        episodeNumber: null,
+        episodeTitle: '',
+        parsedTitle: parsed.parsedTitle,
+        parsedYear: parsed.parsedYear ?? raw.parsedYear,
+        title: finalRecoveredTitle,
+        originalTitle: raw.originalTitle || parsed.parsedTitle,
+        catalogStatus:
+          raw.catalogStatus === 'cataloged' && !looksLikeUnparsedSeriesTitle
+            ? 'cataloged'
+            : 'pending',
+      },
+    };
+  }
+
+  if (
     baseMediaType === 'movie' &&
     raw.catalogStatus === 'unmatched' &&
     parsed.parsedTitle &&
@@ -304,6 +370,26 @@ function migrateEntry(raw: MovieEntry): {
     };
   }
 
+  const baseTitle = bogusWikiOverwrite || englishOverwrotePortuguese ? raw.parsedTitle : raw.title;
+  const baseOriginalTitle = bogusWikiOverwrite ? raw.parsedTitle : raw.originalTitle;
+  const mcuMeta =
+    resolvedFranchise === 'marvel'
+      ? getMcuOrderMetadata({
+          title: baseTitle,
+          originalTitle: baseOriginalTitle,
+          fileName: raw.fileName,
+          year: effectiveYear,
+        })
+      : null;
+  const localizedMcuTitle =
+    mcuMeta?.ruleTitle &&
+    mcuMeta.ruleMediaType === baseMediaType &&
+    normalizeForSearch(baseTitle) === normalizeForSearch(baseOriginalTitle || baseTitle) &&
+    normalizeForSearch(mcuMeta.ruleTitle) !== normalizeForSearch(baseTitle)
+      ? mcuMeta.ruleTitle
+      : baseTitle;
+  const mcuTitleChanged = localizedMcuTitle !== raw.title;
+
   return {
     migrated:
       raw.mediaType === undefined ||
@@ -311,13 +397,14 @@ function migrateEntry(raw: MovieEntry): {
       wasPrePtBr ||
       needsUnmatchedRetry ||
       englishOverwrotePortuguese ||
-      bogusWikiOverwrite,
+      bogusWikiOverwrite ||
+      mcuTitleChanged,
     needsPtRefresh,
     entry: {
       ...raw,
       mediaType: baseMediaType,
-      title: bogusWikiOverwrite || englishOverwrotePortuguese ? raw.parsedTitle : raw.title,
-      originalTitle: bogusWikiOverwrite ? raw.parsedTitle : raw.originalTitle,
+      title: localizedMcuTitle,
+      originalTitle: baseOriginalTitle,
       synopsis: bogusWikiOverwrite ? '' : raw.synopsis,
       posterUrl: bogusWikiOverwrite ? null : raw.posterUrl,
       catalogSource: bogusWikiOverwrite ? '' : raw.catalogSource,
@@ -327,7 +414,7 @@ function migrateEntry(raw: MovieEntry): {
       ptBrTitleVersion: 5,
       seriesKey:
         baseMediaType === 'series'
-          ? raw.seriesKey || makeSeriesKey(raw.title || raw.parsedTitle)
+          ? raw.seriesKey || makeSeriesKey(localizedMcuTitle || raw.parsedTitle)
           : null,
       seasonNumber: raw.seasonNumber ?? null,
       episodeNumber: raw.episodeNumber ?? null,
@@ -926,15 +1013,26 @@ export default function App() {
           let totalBytes = 0;
 
           for (const sf of scannedFiles) {
+            const parsed = parseMovieFilename(sf.fileName, sf.relativePath);
             const sfNormPath = normalizeRelativePathForDrive(sf.relativePath, driveName).toLowerCase();
             const sfNameSizeKey = `${sf.fileName.normalize('NFC').toLowerCase()}::${sf.fileSizeBytes}`;
+            const sizeCandidate =
+              sf.fileSizeBytes > 1_048_576
+                ? existingByDriveLargeSize.get(sf.fileSizeBytes)
+                : undefined;
+            const sizeCandidateMatches =
+              sizeCandidate &&
+              titlesShareSignificantWords(
+                sizeCandidate.parsedTitle || sizeCandidate.title,
+                parsed.parsedTitle
+              )
+                ? sizeCandidate
+                : undefined;
             const existing =
               existingMap.get(sf.id) ??
               existingByNormPath.get(`${driveId}::${sfNormPath}`) ??
               (sf.fileSizeBytes > 0 ? existingByNameSize.get(sfNameSizeKey) : undefined) ??
-              (sf.fileSizeBytes > 1_048_576
-                ? existingByDriveLargeSize.get(sf.fileSizeBytes)
-                : undefined);
+              sizeCandidateMatches;
             const canonicalId = existing ? existing.id : sf.id;
 
             // Skip duplicate entries resolving to the same canonical movie or identical file in the same batch
@@ -975,13 +1073,15 @@ export default function App() {
               }
             }
 
-            const parsed = parseMovieFilename(sf.fileName, sf.relativePath);
-
             if (existing) {
               const shouldReclassifyToSeries =
                 existing.catalogStatus !== 'manual' &&
                 parsed.mediaType === 'series' &&
                 existing.mediaType !== 'series';
+              const shouldReclassifyToMovie =
+                existing.catalogStatus !== 'manual' &&
+                parsed.mediaType === 'movie' &&
+                existing.mediaType === 'series';
 
               const refreshed: MovieEntry = shouldReclassifyToSeries
                 ? {
@@ -1004,29 +1104,57 @@ export default function App() {
                     lastModified: sf.lastModified,
                     hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
                   }
-                : {
-                    ...existing,
-                    driveId,
-                    driveName,
-                    relativePath: sf.relativePath,
-                    fileName: sf.fileName,
-                    franchise:
-                      existing.franchiseVersion === 5
-                        ? existing.franchise
-                        : detectFranchise({
-                            title: existing.title,
-                            originalTitle: existing.originalTitle,
-                            fileName: sf.fileName,
-                            relativePath: sf.relativePath,
-                            synopsis: existing.synopsis,
-                            year: existing.year ?? parsed.parsedYear,
-                            mediaType: existing.mediaType,
-                          }),
-                    franchiseVersion: 5,
-                    fileSizeBytes: sf.fileSizeBytes,
-                    lastModified: sf.lastModified,
-                    hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
-                  };
+                : shouldReclassifyToMovie
+                  ? {
+                      ...existing,
+                      driveId,
+                      driveName,
+                      relativePath: sf.relativePath,
+                      fileName: sf.fileName,
+                      mediaType: 'movie',
+                      seriesKey: null,
+                      seasonNumber: null,
+                      episodeNumber: null,
+                      episodeTitle: '',
+                      parsedTitle: parsed.parsedTitle,
+                      parsedYear: parsed.parsedYear ?? existing.parsedYear,
+                      franchise: detectFranchise({
+                        title: parsed.parsedTitle,
+                        originalTitle: existing.originalTitle,
+                        fileName: sf.fileName,
+                        relativePath: sf.relativePath,
+                        synopsis: existing.synopsis,
+                        year: existing.year ?? parsed.parsedYear,
+                        mediaType: 'movie',
+                      }),
+                      franchiseVersion: 5,
+                      fileSizeBytes: sf.fileSizeBytes,
+                      lastModified: sf.lastModified,
+                      hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
+                    }
+                  : {
+                      ...existing,
+                      driveId,
+                      driveName,
+                      relativePath: sf.relativePath,
+                      fileName: sf.fileName,
+                      franchise:
+                        existing.franchiseVersion === 5
+                          ? existing.franchise
+                          : detectFranchise({
+                              title: existing.title,
+                              originalTitle: existing.originalTitle,
+                              fileName: sf.fileName,
+                              relativePath: sf.relativePath,
+                              synopsis: existing.synopsis,
+                              year: existing.year ?? parsed.parsedYear,
+                              mediaType: existing.mediaType,
+                            }),
+                      franchiseVersion: 5,
+                      fileSizeBytes: sf.fileSizeBytes,
+                      lastModified: sf.lastModified,
+                      hasFileHandle: existing.hasFileHandle || Boolean(sf.fileHandle),
+                    };
               mergedEntries.push(refreshed);
               if (refreshed.catalogStatus === 'pending' || refreshed.catalogStatus === 'unmatched') {
                 toCatalog.push(refreshed);
@@ -1482,7 +1610,7 @@ export default function App() {
       await ingestScannedFiles(drive.id, drive.name, 'directory-handle', scannedFiles, handle, true);
     } catch {
       setScanningLabel(null);
-      showNotice('error', `Não foi possível acessar "${drive.name}" novamente.`);
+      await handleScanDirectoryHandle();
     }
   };
 
@@ -1953,7 +2081,7 @@ export default function App() {
   // Filtered Movies (strictly mediaType === 'movie')
   const filteredMovies = useMemo(() => {
     if (navFilter === 'series') return [];
-    const q = searchTerm.trim().toLowerCase();
+    const q = normalizeForSearch(searchTerm.trim());
 
     const list = items.filter((m) => {
       if (m.mediaType !== 'movie') return false;
@@ -1969,17 +2097,28 @@ export default function App() {
       }
 
       if (q) {
-        const haystack = [
-          m.title,
-          m.originalTitle,
-          m.director,
-          m.fileName,
-          m.relativePath,
-          m.genres.join(' '),
-          m.cast.join(' '),
-        ]
-          .join(' ')
-          .toLowerCase();
+        const mcuAlias =
+          m.franchise === 'marvel'
+            ? getMcuOrderMetadata({
+                title: m.title,
+                originalTitle: m.originalTitle,
+                fileName: m.fileName,
+                year: m.year,
+              }).ruleTitle ?? ''
+            : '';
+        const haystack = normalizeForSearch(
+          [
+            m.title,
+            m.originalTitle,
+            m.parsedTitle,
+            mcuAlias,
+            m.director,
+            m.fileName,
+            m.relativePath,
+            m.genres.join(' '),
+            m.cast.join(' '),
+          ].join(' ')
+        );
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -2009,7 +2148,7 @@ export default function App() {
     if (navFilter === 'movies' && !selectedDriveId && !selectedGenre) {
       return [];
     }
-    const q = searchTerm.trim().toLowerCase();
+    const q = normalizeForSearch(searchTerm.trim());
 
     const matchedEpisodes = items.filter((m) => {
       if (m.mediaType !== 'series') return false;
@@ -2030,16 +2169,26 @@ export default function App() {
         return false;
       }
       if (q) {
-        const haystack = [
-          sg.title,
-          sg.originalTitle,
-          sg.director,
-          sg.genres.join(' '),
-          sg.cast.join(' '),
-          sg.episodes.map((e) => `${e.episodeTitle} ${e.fileName}`).join(' '),
-        ]
-          .join(' ')
-          .toLowerCase();
+        const mcuAlias =
+          sg.franchise === 'marvel'
+            ? getMcuOrderMetadata({
+                title: sg.title,
+                originalTitle: sg.originalTitle,
+                fileName: sg.episodes[0]?.fileName,
+                year: sg.year,
+              }).ruleTitle ?? ''
+            : '';
+        const haystack = normalizeForSearch(
+          [
+            sg.title,
+            sg.originalTitle,
+            mcuAlias,
+            sg.director,
+            sg.genres.join(' '),
+            sg.cast.join(' '),
+            sg.episodes.map((e) => `${e.episodeTitle} ${e.fileName}`).join(' '),
+          ].join(' ')
+        );
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -2856,15 +3005,15 @@ export default function App() {
                     <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/[0.06]">
                       <button
                         type="button"
-                        onClick={() => handleChangeMcuOrder('chronological')}
+                        onClick={() => handleChangeMcuOrder('default')}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          mcuOrderMode === 'chronological'
-                            ? 'bg-amber-500 text-slate-950 font-semibold'
-                            : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
+                          mcuOrderMode === 'default'
+                            ? 'bg-[#232836] text-white'
+                            : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
                         }`}
                       >
-                        <Clock className="h-3.5 w-3.5" />
-                        Ordem Cronológica
+                        <LayoutGrid className="h-3.5 w-3.5" />
+                        Separado (Padrão)
                       </button>
                       <button
                         type="button"
@@ -2880,15 +3029,15 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleChangeMcuOrder('default')}
+                        onClick={() => handleChangeMcuOrder('chronological')}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          mcuOrderMode === 'default'
-                            ? 'bg-[#232836] text-white'
-                            : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                          mcuOrderMode === 'chronological'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
                         }`}
                       >
-                        <LayoutGrid className="h-3.5 w-3.5" />
-                        Separado (Padrão)
+                        <Clock className="h-3.5 w-3.5" />
+                        Ordem Cronológica
                       </button>
                     </div>
                   </div>
@@ -3030,7 +3179,7 @@ export default function App() {
                   </div>
 
                   {viewMode === 'grid' ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 gap-y-9 pt-5">
                       {orderedMcuItems.map((entry, idx) => {
                         const seqLabel = `#${String(idx + 1).padStart(2, '0')}`;
                         const releaseBadge = entry.order.releaseNumber
@@ -3043,29 +3192,36 @@ export default function App() {
                           return (
                             <article
                               key={`mcu-missing-${rule.id}`}
-                              className="flex flex-col opacity-70"
+                              className="group flex flex-col opacity-75"
                             >
-                              <div className="relative aspect-[2/3] w-full rounded-lg border border-dashed border-white/[0.16] bg-[#11141B] flex flex-col items-center justify-center p-4 text-center select-none">
+                              <div className="relative">
                                 <span
-                                  className={`pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide uppercase ${
+                                  className={`pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md text-[10px] font-bold tracking-wider uppercase border-t border-x shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.55)] ${
                                     isSeriesRule
-                                      ? 'bg-sky-400/30 text-sky-200 border border-sky-400/30'
-                                      : 'bg-amber-400/25 text-amber-200 border border-amber-400/30'
+                                      ? 'bg-sky-950/85 text-sky-300/90 border-sky-400/35'
+                                      : 'bg-amber-950/85 text-amber-300/90 border-amber-400/35'
                                   }`}
                                 >
+                                  {isSeriesRule ? (
+                                    <Tv className="h-2.5 w-2.5" />
+                                  ) : (
+                                    <Film className="h-2.5 w-2.5" />
+                                  )}
                                   {isSeriesRule ? 'Série' : 'Filme'}
                                 </span>
-                                {isSeriesRule ? (
-                                  <Tv className="h-8 w-8 text-slate-600 mb-2.5" />
-                                ) : (
-                                  <Film className="h-8 w-8 text-slate-600 mb-2.5" />
-                                )}
-                                <span className="text-[11px] font-medium text-slate-400 leading-snug">
-                                  Não encontrado no HD
-                                </span>
-                                <span className="mt-1 font-mono text-[11px] text-slate-500">
-                                  {rule.year}
-                                </span>
+                                <div className="relative z-10 aspect-[2/3] w-full rounded-lg border border-dashed border-white/[0.16] bg-[#11141B] shadow-[0_6px_18px_rgba(0,0,0,0.6)] flex flex-col items-center justify-center p-4 text-center select-none">
+                                  {isSeriesRule ? (
+                                    <Tv className="h-8 w-8 text-slate-600 mb-2.5" />
+                                  ) : (
+                                    <Film className="h-8 w-8 text-slate-600 mb-2.5" />
+                                  )}
+                                  <span className="text-[11px] font-medium text-slate-400 leading-snug">
+                                    Não encontrado no HD
+                                  </span>
+                                  <span className="mt-1 font-mono text-[11px] text-slate-500">
+                                    {rule.year}
+                                  </span>
+                                </div>
                               </div>
 
                               <div className="mt-2.5 w-full text-left">
@@ -3105,10 +3261,14 @@ export default function App() {
                           return (
                             <article key={`mcu-${series.seriesKey}`} className="group flex flex-col">
                               <div className="relative">
+                                <span className="pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md bg-gradient-to-b from-sky-300 via-sky-400 to-sky-500 text-slate-950 text-[10px] font-bold tracking-wider uppercase border-t border-x border-sky-200/75 shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:-translate-y-0.5">
+                                  <Tv className="h-2.5 w-2.5" />
+                                  Série
+                                </span>
                                 <button
                                   type="button"
                                   onClick={() => setSelectedSeriesKey(series.seriesKey)}
-                                  className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                                  className="relative z-10 w-full block text-left rounded-lg overflow-hidden shadow-[0_8px_20px_rgba(0,0,0,0.7)] ring-1 ring-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                                 >
                                   <PosterArtwork
                                     posterUrl={series.posterUrl}
@@ -3118,9 +3278,6 @@ export default function App() {
                                     status={series.catalogStatus}
                                     className="aspect-[2/3] w-full rounded-lg"
                                   />
-                                  <span className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-sky-400/95 text-slate-950 text-[10px] font-bold tracking-wide uppercase shadow">
-                                    Série
-                                  </span>
                                   {seriesPct > 0 && (
                                     <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
                                       <div
@@ -3131,7 +3288,7 @@ export default function App() {
                                   )}
                                 </button>
 
-                                <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                                <div className="pointer-events-none absolute inset-0 z-20 rounded-lg bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
                                   <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
                                     <button
                                       type="button"
@@ -3250,10 +3407,14 @@ export default function App() {
                         return (
                           <article key={`mcu-${movie.id}`} className="group flex flex-col">
                             <div className="relative">
+                              <span className="pointer-events-none absolute -top-[21px] left-2.5 z-0 inline-flex items-center gap-1 px-2.5 pt-1 pb-2.5 rounded-t-md bg-gradient-to-b from-amber-300 via-amber-400 to-amber-500 text-slate-950 text-[10px] font-bold tracking-wider uppercase border-t border-x border-amber-200/75 shadow-[inset_0_-6px_8px_-4px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:-translate-y-0.5">
+                                <Film className="h-2.5 w-2.5" />
+                                Filme
+                              </span>
                               <button
                                 type="button"
                                 onClick={() => setSelectedMovieId(movie.id)}
-                                className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                                className="relative z-10 w-full block text-left rounded-lg overflow-hidden shadow-[0_8px_20px_rgba(0,0,0,0.7)] ring-1 ring-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                               >
                                 <PosterArtwork
                                   posterUrl={movie.posterUrl}
@@ -3263,9 +3424,6 @@ export default function App() {
                                   status={movie.catalogStatus}
                                   className="aspect-[2/3] w-full rounded-lg"
                                 />
-                                <span className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-amber-400/95 text-slate-950 text-[10px] font-bold tracking-wide uppercase shadow">
-                                  Filme
-                                </span>
                                 {moviePct > 0 && (
                                   <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/75 rounded-b-lg overflow-hidden">
                                     <div
@@ -3276,7 +3434,7 @@ export default function App() {
                                 )}
                               </button>
 
-                              <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
+                              <div className="pointer-events-none absolute inset-0 z-20 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
                                 <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
                                   <button
                                     type="button"

@@ -106,11 +106,14 @@ export async function scanDirectoryHandle(
           });
           continue;
         }
-        if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) {
+        if (!isVideoFileName(entry.name)) {
           continue;
         }
         try {
           const file = await fileHandle.getFile();
+          if (isSampleOrExtraFile(relPath, file.size)) {
+            continue;
+          }
           results.push({
             id: makeDeterministicId(driveId, relPath),
             driveId,
@@ -162,7 +165,7 @@ export function scanFileList(fileList: FileList | File[]): {
       });
       continue;
     }
-    if (!isVideoFileName(file.name) || isSampleOrExtraFile(relPath)) {
+    if (!isVideoFileName(file.name) || isSampleOrExtraFile(relPath, file.size)) {
       continue;
     }
     files.push({
@@ -240,10 +243,11 @@ export async function scanDataTransfer(dataTransfer: DataTransfer): Promise<{
         });
         return;
       }
-      if (!isVideoFileName(entry.name) || isSampleOrExtraFile(relPath)) return;
+      if (!isVideoFileName(entry.name)) return;
       const file = await new Promise<File>((resolve, reject) =>
         fileEntry.file(resolve, reject)
       );
+      if (isSampleOrExtraFile(relPath, file.size)) return;
       files.push({
         id: makeDeterministicId(driveId, relPath),
         driveId,

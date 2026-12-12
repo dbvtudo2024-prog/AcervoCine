@@ -24,15 +24,22 @@ export const VIDEO_EXTENSIONS = new Set([
   'webm',
   'ts',
   'm2ts',
+  'mts',
   'mpg',
   'mpeg',
+  'm2v',
   'flv',
+  'f4v',
   'vob',
   'ogv',
+  'ogm',
   'divx',
   'rmvb',
   '3gp',
+  '3g2',
   'asf',
+  'wtv',
+  'dat',
 ]);
 
 const GENERIC_FILENAMES = new Set([
@@ -59,9 +66,11 @@ export function isVideoFileName(fileName: string): boolean {
   return VIDEO_EXTENSIONS.has(ext);
 }
 
-export function isSampleOrExtraFile(relativePath: string): boolean {
+export function isSampleOrExtraFile(relativePath: string, fileSizeBytes?: number): boolean {
   const lower = relativePath.toLowerCase();
   const base = lower.split('/').pop() ?? lower;
+  const isSmallOrUnknown = fileSizeBytes === undefined || fileSizeBytes < 250_000_000;
+  if (!isSmallOrUnknown) return false;
   return (
     /\bsample\b/.test(base) ||
     /\/samples?\//.test(lower) ||
@@ -160,12 +169,20 @@ export function parseMovieFilename(fileName: string, relativePath = ''): ParsedM
 
   // Pattern 1: S01E02 or T01E02 or S01 E02
   const seMatch = spacedBase.match(/\b[ST](\d{1,2})\s*[-–.]?\s*E(?:P)?(\d{1,3})\b/i);
-  // Pattern 2: 1x02
-  const xMatch = !seMatch ? spacedBase.match(/\b(\d{1,2})x(\d{1,3})\b/i) : null;
+  // Pattern 2: 1x02 (ignore video aspect ratios such as 16x9, 4x3, 21x9)
+  const rawXMatch = !seMatch ? spacedBase.match(/\b(\d{1,2})x(\d{1,3})\b/i) : null;
+  const xMatch =
+    rawXMatch && !/^(?:16x9|4x3|21x9)$/i.test(rawXMatch[0]) ? rawXMatch : null;
   // Pattern 3: Folder is "Season 1" / "Temporada 02" and filename has E01 / Ep 01 / Episodio 01
-  const folderSeasonMatch = parentFolder.match(/(?:season|temporada|temp|s)\s*0*(\d{1,2})\b/i);
+  const folderSeasonMatch = parentFolder.match(
+    /\b(?:season|temporada|temp|s)\s*0*(\d{1,2})\b/i
+  );
   const fileEpOnlyMatch =
-    !seMatch && !xMatch ? spacedBase.match(/\b(?:ep(?:is[oó]dio)?|e)\s*0*(\d{1,3})\b/i) : null;
+    !seMatch && !xMatch
+      ? folderSeasonMatch
+        ? spacedBase.match(/\b(?:ep(?:is[oó]dio)?|e)\s*0*(\d{1,3})\b/i)
+        : spacedBase.match(/\b(?:ep(?:is[oó]dio)?\s*|e(?=\d{2,3}\b))0*(\d{1,3})\b/i)
+      : null;
 
   let workingForTitle = spacedBase;
 

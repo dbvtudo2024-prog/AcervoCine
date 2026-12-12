@@ -17,6 +17,8 @@ export interface McuCatalogRule {
 
 export interface McuOrderMetadata {
   ruleId: string | null;
+  ruleTitle: string | null;
+  ruleMediaType: MediaType | null;
   releaseRank: number;
   chronologicalRank: number;
   releaseNumber: number | null;
@@ -916,6 +918,8 @@ export function getMcuOrderMetadata(input: {
       if (rule.pattern.test(text)) {
         return {
           ruleId: rule.id,
+          ruleTitle: rule.title,
+          ruleMediaType: rule.mediaType,
           releaseRank: rule.releaseRank,
           chronologicalRank: rule.chronologicalRank,
           releaseNumber: Number.isInteger(rule.releaseRank) ? rule.releaseRank : null,
@@ -930,6 +934,8 @@ export function getMcuOrderMetadata(input: {
   const fallbackRank = input.year && input.year > 1900 ? 1000 + input.year : 9999;
   return {
     ruleId: null,
+    ruleTitle: null,
+    ruleMediaType: null,
     releaseRank: fallbackRank,
     chronologicalRank: fallbackRank,
     releaseNumber: null,
@@ -987,6 +993,8 @@ export function buildOrderedMcuList(
         rule,
         order: {
           ruleId: rule.id,
+          ruleTitle: rule.title,
+          ruleMediaType: rule.mediaType,
           releaseRank: rule.releaseRank,
           chronologicalRank: rule.chronologicalRank,
           releaseNumber: Number.isInteger(rule.releaseRank) ? rule.releaseRank : null,
