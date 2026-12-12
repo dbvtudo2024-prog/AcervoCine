@@ -444,6 +444,13 @@ export function detectFranchise(input: {
   if (/\blanternas|lanterns\b/i.test(titleOnly) && mediaType === 'series' && ((year && year >= 2025) || /\b(dcu|dc\s*studios)\b/i.test(`${titleAndPath} ${synopsis}`))) {
     return 'dc';
   }
+  if (
+    /\b(?:the\s+)?flash\b/i.test(titleOnly) &&
+    mediaType === 'movie' &&
+    (year === 2023 || (/\bthe\s+flash\b/i.test(titleOnly) && (!year || year >= 2022)))
+  ) {
+    return 'dc';
+  }
 
   if (DCU_TITLE_PATTERN.test(titleOnly) || DCU_SYNOPSIS_PATTERN.test(synopsis)) {
     return 'dc';

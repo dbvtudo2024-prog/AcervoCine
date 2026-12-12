@@ -8,6 +8,7 @@ export interface McuCatalogRule {
   year: number;
   mediaType: MediaType;
   pattern: RegExp;
+  matches?: (ctx: { text: string; year: number | null }) => boolean;
   releaseRank: number;
   chronologicalRank: number;
   timelinePeriod: string;
@@ -896,26 +897,305 @@ export const MCU_CATALOG_RULES: McuCatalogRule[] = [
   },
 ];
 
+export const DCU_CATALOG_RULES: McuCatalogRule[] = [
+  {
+    id: 'wonder-woman-1984',
+    title: 'Mulher-Maravilha 1984',
+    year: 2020,
+    mediaType: 'movie',
+    pattern: /\b(mulher[- ]maravilha\s*1984|wonder\s+woman\s*1984|ww84)\b/i,
+    releaseRank: 9,
+    chronologicalRank: 2,
+    timelinePeriod: '1984',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'wonder-woman-2017',
+    title: 'Mulher-Maravilha',
+    year: 2017,
+    mediaType: 'movie',
+    pattern: /\b(mulher[- ]maravilha|wonder\s+woman)\b/i,
+    releaseRank: 4,
+    chronologicalRank: 1,
+    timelinePeriod: '1918',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'man-of-steel',
+    title: 'O Homem de Aço',
+    year: 2013,
+    mediaType: 'movie',
+    pattern: /\b(homem\s+de\s+a[cç]o|man\s+of\s+steel)\b/i,
+    releaseRank: 1,
+    chronologicalRank: 3,
+    timelinePeriod: '2013',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'batman-v-superman',
+    title: 'Batman vs Superman: A Origem da Justiça',
+    year: 2016,
+    mediaType: 'movie',
+    pattern: /\b(batman\s+v(?:s)?\.?\s+superman|origem\s+da\s+justi[cç]a|dawn\s+of\s+justice)\b/i,
+    releaseRank: 2,
+    chronologicalRank: 4,
+    timelinePeriod: '2015',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'the-suicide-squad-2021',
+    title: 'O Esquadrão Suicida',
+    year: 2021,
+    mediaType: 'movie',
+    pattern: /\b(o\s+esquadr[aã]o\s+suicida|the\s+suicide\s+squad)\b/i,
+    matches: ({ text, year }) =>
+      (/\b(o\s+esquadr[aã]o\s+suicida|the\s+suicide\s+squad)\b/i.test(text) &&
+        (year === null || year >= 2020)) ||
+      (/\b(esquadr[aã]o\s+suicida|suicide\s+squad)\b/i.test(text) &&
+        year !== null &&
+        year >= 2020),
+    releaseRank: 10,
+    chronologicalRank: 10,
+    timelinePeriod: '2021',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'suicide-squad-2016',
+    title: 'Esquadrão Suicida',
+    year: 2016,
+    mediaType: 'movie',
+    pattern: /\b(esquadr[aã]o\s+suicida|suicide\s+squad)\b/i,
+    releaseRank: 3,
+    chronologicalRank: 5,
+    timelinePeriod: '2016',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'justice-league',
+    title: 'Liga da Justiça',
+    year: 2017,
+    mediaType: 'movie',
+    pattern: /\b(liga\s+da\s+justi[cç]a|justice\s+league)\b/i,
+    releaseRank: 5,
+    chronologicalRank: 6,
+    timelinePeriod: '2017',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'aquaman-2',
+    title: 'Aquaman 2: O Reino Perdido',
+    year: 2023,
+    mediaType: 'movie',
+    pattern: /\b(aquaman.*(?:2|reino\s+perdido|lost\s+kingdom)|reino\s+perdido|lost\s+kingdom)\b/i,
+    releaseRank: 16,
+    chronologicalRank: 16,
+    timelinePeriod: '2023',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'aquaman-1',
+    title: 'Aquaman',
+    year: 2018,
+    mediaType: 'movie',
+    pattern: /\baquaman\b/i,
+    releaseRank: 6,
+    chronologicalRank: 7,
+    timelinePeriod: '2018',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'shazam-2',
+    title: 'Shazam! Fúria dos Deuses',
+    year: 2023,
+    mediaType: 'movie',
+    pattern: /\b(shazam.*(?:2|f[uú]ria\s+dos\s+deuses|fury\s+of\s+the\s+gods)|f[uú]ria\s+dos\s+deuses|fury\s+of\s+the\s+gods)\b/i,
+    releaseRank: 13,
+    chronologicalRank: 13,
+    timelinePeriod: '2023',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'shazam-1',
+    title: 'Shazam!',
+    year: 2019,
+    mediaType: 'movie',
+    pattern: /\bshazam\b/i,
+    releaseRank: 7,
+    chronologicalRank: 8,
+    timelinePeriod: '2018–2019',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'birds-of-prey',
+    title: 'Aves de Rapina: Arlequina e sua Emancipação Fantabulosa',
+    year: 2020,
+    mediaType: 'movie',
+    pattern: /\b(aves\s+de\s+rapina|birds\s+of\s+prey)\b/i,
+    releaseRank: 8,
+    chronologicalRank: 9,
+    timelinePeriod: '2020',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'peacemaker',
+    title: 'Pacificador',
+    year: 2022,
+    mediaType: 'series',
+    pattern: /\b(pacificador|peacemaker)\b/i,
+    releaseRank: 11,
+    chronologicalRank: 11,
+    timelinePeriod: '2022–2025',
+    phaseLabel: 'DCEU / DCU',
+    includeInGaps: true,
+  },
+  {
+    id: 'black-adam',
+    title: 'Adão Negro',
+    year: 2022,
+    mediaType: 'movie',
+    pattern: /\b(ad[aã]o\s+negro|black\s+adam)\b/i,
+    releaseRank: 12,
+    chronologicalRank: 12,
+    timelinePeriod: '2022',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'the-flash',
+    title: 'The Flash',
+    year: 2023,
+    mediaType: 'movie',
+    pattern: /\b(?:the\s+)?flash\b/i,
+    matches: ({ text, year }) =>
+      /\bthe\s+flash\b/i.test(text) || (/\bflash\b/i.test(text) && year === 2023),
+    releaseRank: 14,
+    chronologicalRank: 14,
+    timelinePeriod: '2023',
+    phaseLabel: 'DCEU',
+    includeInGaps: true,
+  },
+  {
+    id: 'blue-beetle',
+    title: 'Besouro Azul',
+    year: 2023,
+    mediaType: 'movie',
+    pattern: /\b(besouro\s+azul|blue\s+beetle)\b/i,
+    releaseRank: 15,
+    chronologicalRank: 15,
+    timelinePeriod: '2023',
+    phaseLabel: 'DCEU / DCU',
+    includeInGaps: true,
+  },
+  {
+    id: 'creature-commandos',
+    title: 'Comando das Criaturas',
+    year: 2024,
+    mediaType: 'series',
+    pattern: /\b(comando\s+das\s+criaturas|creature\s+commandos)\b/i,
+    releaseRank: 17,
+    chronologicalRank: 17,
+    timelinePeriod: '2024–2025',
+    phaseLabel: 'DCU · Cap. 1',
+    includeInGaps: true,
+  },
+  {
+    id: 'superman-2025',
+    title: 'Superman',
+    year: 2025,
+    mediaType: 'movie',
+    pattern: /\bsuperman\b/i,
+    matches: ({ text, year }) =>
+      /\bsuperman\b/i.test(text) &&
+      !/\b(batman|homem\s+de\s+a[cç]o|man\s+of\s+steel|retorno|returns|lois)\b/i.test(text) &&
+      (year === null || year >= 2024),
+    releaseRank: 18,
+    chronologicalRank: 18,
+    timelinePeriod: '2025',
+    phaseLabel: 'DCU · Cap. 1',
+    includeInGaps: true,
+  },
+  {
+    id: 'supergirl-2026',
+    title: 'Supergirl',
+    year: 2026,
+    mediaType: 'movie',
+    pattern: /\bsupergirl\b/i,
+    matches: ({ text, year }) =>
+      /\bsupergirl\b/i.test(text) &&
+      (year === null || year >= 2025 || /\b(mulher\s+do\s+amanha|woman\s+of\s+tomorrow|dcu)\b/i.test(text)),
+    releaseRank: 19,
+    chronologicalRank: 19,
+    timelinePeriod: '2026',
+    phaseLabel: 'DCU · Cap. 1',
+    includeInGaps: false,
+  },
+  {
+    id: 'lanterns-2026',
+    title: 'Lanternas',
+    year: 2026,
+    mediaType: 'series',
+    pattern: /\b(lanternas|lanterns)\b/i,
+    releaseRank: 20,
+    chronologicalRank: 20,
+    timelinePeriod: '2026',
+    phaseLabel: 'DCU · Cap. 1',
+    includeInGaps: false,
+  },
+  {
+    id: 'clayface-2026',
+    title: 'Cara-de-Barro',
+    year: 2026,
+    mediaType: 'movie',
+    pattern: /\b(cara[- ]de[- ]barro|clayface)\b/i,
+    releaseRank: 21,
+    chronologicalRank: 21,
+    timelinePeriod: '2026',
+    phaseLabel: 'DCU · Cap. 1',
+    includeInGaps: false,
+  },
+];
+
 function stripAccents(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
-export function getMcuOrderMetadata(input: {
-  title: string;
-  originalTitle?: string;
-  fileName?: string;
-  year?: number | null;
-}): McuOrderMetadata {
+function getOrderMetadataFromRules(
+  rules: McuCatalogRule[],
+  fallbackLabel: string,
+  input: {
+    title: string;
+    originalTitle?: string;
+    fileName?: string;
+    year?: number | null;
+  }
+): McuOrderMetadata {
   const candidates = [
     stripAccents(input.title || ''),
     stripAccents(input.originalTitle || ''),
     stripAccents((input.fileName || '').replace(/[._]/g, ' ')),
   ];
+  const combinedText = candidates.filter((c) => c.trim()).join(' ');
+  const yearVal = input.year ?? null;
 
   for (const text of candidates) {
     if (!text.trim()) continue;
-    for (const rule of MCU_CATALOG_RULES) {
-      if (rule.pattern.test(text)) {
+    for (const rule of rules) {
+      const matched = rule.matches
+        ? rule.matches({ text, year: yearVal }) || rule.matches({ text: combinedText, year: yearVal })
+        : rule.pattern.test(text);
+      if (matched) {
         return {
           ruleId: rule.id,
           ruleTitle: rule.title,
@@ -930,7 +1210,6 @@ export function getMcuOrderMetadata(input: {
     }
   }
 
-  // Fallback for custom MCU entries using their release year
   const fallbackRank = input.year && input.year > 1900 ? 1000 + input.year : 9999;
   return {
     ruleId: null,
@@ -939,9 +1218,27 @@ export function getMcuOrderMetadata(input: {
     releaseRank: fallbackRank,
     chronologicalRank: fallbackRank,
     releaseNumber: null,
-    timelinePeriod: input.year ? String(input.year) : 'MCU',
-    phaseLabel: 'MCU',
+    timelinePeriod: input.year ? String(input.year) : fallbackLabel,
+    phaseLabel: fallbackLabel,
   };
+}
+
+export function getMcuOrderMetadata(input: {
+  title: string;
+  originalTitle?: string;
+  fileName?: string;
+  year?: number | null;
+}): McuOrderMetadata {
+  return getOrderMetadataFromRules(MCU_CATALOG_RULES, 'MCU', input);
+}
+
+export function getDcuOrderMetadata(input: {
+  title: string;
+  originalTitle?: string;
+  fileName?: string;
+  year?: number | null;
+}): McuOrderMetadata {
+  return getOrderMetadataFromRules(DCU_CATALOG_RULES, 'DCU', input);
 }
 
 export type UnifiedMcuEntry =
@@ -949,17 +1246,20 @@ export type UnifiedMcuEntry =
   | { kind: 'series'; series: SeriesGroup; order: McuOrderMetadata }
   | { kind: 'missing'; rule: McuCatalogRule; order: McuOrderMetadata };
 
-export function buildOrderedMcuList(
+export function buildOrderedUniverseList(
+  franchise: 'marvel' | 'dc',
   movies: MovieEntry[],
   seriesGroups: SeriesGroup[],
   mode: Exclude<McuOrderMode, 'default'>,
   options?: { includeMissingGaps?: boolean; searchTerm?: string }
 ): UnifiedMcuEntry[] {
+  const rules = franchise === 'dc' ? DCU_CATALOG_RULES : MCU_CATALOG_RULES;
+  const getMeta = franchise === 'dc' ? getDcuOrderMetadata : getMcuOrderMetadata;
   const matchedRuleIds = new Set<string>();
   const combined: UnifiedMcuEntry[] = [];
 
   for (const movie of movies) {
-    const order = getMcuOrderMetadata({
+    const order = getMeta({
       title: movie.title,
       originalTitle: movie.originalTitle,
       fileName: movie.fileName,
@@ -970,7 +1270,7 @@ export function buildOrderedMcuList(
   }
 
   for (const series of seriesGroups) {
-    const order = getMcuOrderMetadata({
+    const order = getMeta({
       title: series.title,
       originalTitle: series.originalTitle,
       fileName: series.episodes[0]?.fileName,
@@ -982,7 +1282,7 @@ export function buildOrderedMcuList(
 
   if (options?.includeMissingGaps) {
     const q = stripAccents((options.searchTerm || '').trim().toLowerCase());
-    for (const rule of MCU_CATALOG_RULES) {
+    for (const rule of rules) {
       if (!rule.includeInGaps || matchedRuleIds.has(rule.id)) continue;
       if (q) {
         const haystack = stripAccents(`${rule.title} ${rule.year} ${rule.phaseLabel}`).toLowerCase();
@@ -1042,4 +1342,13 @@ export function buildOrderedMcuList(
   });
 
   return combined;
+}
+
+export function buildOrderedMcuList(
+  movies: MovieEntry[],
+  seriesGroups: SeriesGroup[],
+  mode: Exclude<McuOrderMode, 'default'>,
+  options?: { includeMissingGaps?: boolean; searchTerm?: string }
+): UnifiedMcuEntry[] {
+  return buildOrderedUniverseList('marvel', movies, seriesGroups, mode, options);
 }

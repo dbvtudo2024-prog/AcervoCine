@@ -10,6 +10,7 @@ import {
   FolderPlus,
   HardDrive,
   Heart,
+  ImagePlus,
   LayoutGrid,
   List,
   Menu,
@@ -78,7 +79,8 @@ import {
   setSessionSubtitles,
 } from './utils/libraryDb';
 import {
-  buildOrderedMcuList,
+  buildOrderedUniverseList,
+  getDcuOrderMetadata,
   getMcuOrderMetadata,
   type McuOrderMode,
 } from './utils/mcuOrder';
@@ -306,7 +308,14 @@ function migrateEntry(raw: MovieEntry): {
             fileName: raw.fileName,
             year: effectiveYear,
           })
-        : null;
+        : recoveredFranchise === 'dc'
+          ? getDcuOrderMetadata({
+              title: recoveredMovieTitle,
+              originalTitle: raw.originalTitle,
+              fileName: raw.fileName,
+              year: effectiveYear,
+            })
+          : null;
     const finalRecoveredTitle =
       mcuRule?.ruleTitle &&
       mcuRule.ruleMediaType === 'movie' &&
@@ -380,7 +389,14 @@ function migrateEntry(raw: MovieEntry): {
           fileName: raw.fileName,
           year: effectiveYear,
         })
-      : null;
+      : resolvedFranchise === 'dc'
+        ? getDcuOrderMetadata({
+            title: baseTitle,
+            originalTitle: baseOriginalTitle,
+            fileName: raw.fileName,
+            year: effectiveYear,
+          })
+        : null;
   const localizedMcuTitle =
     mcuMeta?.ruleTitle &&
     mcuMeta.ruleMediaType === baseMediaType &&
@@ -674,11 +690,31 @@ export default function App() {
     }
     return 'default';
   });
+  const [dcuOrderMode, setDcuOrderMode] = useState<McuOrderMode>(() => {
+    try {
+      const saved = localStorage.getItem('acervocine_dcu_order');
+      if (saved === 'chronological' || saved === 'release' || saved === 'default') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    return 'default';
+  });
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [selectedMovieId, setSelectedMovieId] = useState<string | null>(null);
+  const [movieModalInitialTab, setMovieModalInitialTab] = useState<'details' | 'cover'>('details');
   const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(null);
+
+  const openMovieDetails = useCallback(
+    (movieId: string, initialTab: 'details' | 'cover' = 'details') => {
+      setMovieModalInitialTab(initialTab);
+      setSelectedMovieId(movieId);
+    },
+    []
+  );
 
   // Quick inline rename modal for table/card edit
   const [quickRenameTarget, setQuickRenameTarget] = useState<{
@@ -1681,6 +1717,21 @@ export default function App() {
     setItems((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
   };
 
+  const handleChangeMovieCover = async (movie: MovieEntry, nextPosterUrl: string | null) => {
+    const updated: MovieEntry = {
+      ...movie,
+      posterUrl: nextPosterUrl,
+      catalogStatus: 'manual',
+    };
+    await handleUpdateEntry(updated);
+    showNotice(
+      'info',
+      nextPosterUrl
+        ? `Capa de "${movie.title}" atualizada sem alterar o título.`
+        : `Capa de "${movie.title}" removida.`
+    );
+  };
+
   const handleDeleteEntry = async (movieId: string) => {
     await deleteMovie(movieId);
     setItems((prev) => prev.filter((m) => m.id !== movieId));
@@ -2105,7 +2156,14 @@ export default function App() {
                 fileName: m.fileName,
                 year: m.year,
               }).ruleTitle ?? ''
-            : '';
+            : m.franchise === 'dc'
+              ? getDcuOrderMetadata({
+                  title: m.title,
+                  originalTitle: m.originalTitle,
+                  fileName: m.fileName,
+                  year: m.year,
+                }).ruleTitle ?? ''
+              : '';
         const haystack = normalizeForSearch(
           [
             m.title,
@@ -2177,7 +2235,14 @@ export default function App() {
                 fileName: sg.episodes[0]?.fileName,
                 year: sg.year,
               }).ruleTitle ?? ''
-            : '';
+            : sg.franchise === 'dc'
+              ? getDcuOrderMetadata({
+                  title: sg.title,
+                  originalTitle: sg.originalTitle,
+                  fileName: sg.episodes[0]?.fileName,
+                  year: sg.year,
+                }).ruleTitle ?? ''
+              : '';
         const haystack = normalizeForSearch(
           [
             sg.title,
@@ -2264,16 +2329,27 @@ export default function App() {
       .slice(0, 12);
   }, [items, searchTerm, selectedGenre, selectedDriveId, navFilter]);
 
-  const isMcuView = navFilter === 'marvel' && !selectedDriveId && !selectedGenre;
-  const isMcuOrderedView = isMcuView && mcuOrderMode !== 'default';
+  const activeUniverse: 'marvel' | 'dc' | null =
+    navFilter === 'marvel' ? 'marvel' : navFilter === 'dc' ? 'dc' : null;
+  const isMcuView = activeUniverse !== null && !selectedDriveId && !selectedGenre;
+  const activeUniverseOrderMode =
+    activeUniverse === 'dc' ? dcuOrderMode : mcuOrderMode;
+  const isMcuOrderedView = isMcuView && activeUniverseOrderMode !== 'default';
+  const activeUniverseLabel = activeUniverse === 'dc' ? 'DCU' : 'MCU';
 
   const orderedMcuItems = useMemo(() => {
-    if (!isMcuView || mcuOrderMode === 'default') return [];
-    return buildOrderedMcuList(filteredMovies, filteredSeries, mcuOrderMode, {
-      includeMissingGaps: true,
-      searchTerm,
-    });
-  }, [isMcuView, mcuOrderMode, filteredMovies, filteredSeries, searchTerm]);
+    if (!isMcuView || !activeUniverse || activeUniverseOrderMode === 'default') return [];
+    return buildOrderedUniverseList(
+      activeUniverse,
+      filteredMovies,
+      filteredSeries,
+      activeUniverseOrderMode,
+      {
+        includeMissingGaps: true,
+        searchTerm,
+      }
+    );
+  }, [isMcuView, activeUniverse, activeUniverseOrderMode, filteredMovies, filteredSeries, searchTerm]);
 
   const mcuStats = useMemo(() => {
     let owned = 0;
@@ -2318,14 +2394,26 @@ export default function App() {
     return null;
   }, [orderedMcuItems]);
 
-  const handleChangeMcuOrder = useCallback((mode: McuOrderMode) => {
-    setMcuOrderMode(mode);
-    try {
-      localStorage.setItem('acervocine_mcu_order', mode);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
+  const handleChangeMcuOrder = useCallback(
+    (mode: McuOrderMode) => {
+      if (activeUniverse === 'dc') {
+        setDcuOrderMode(mode);
+        try {
+          localStorage.setItem('acervocine_dcu_order', mode);
+        } catch {
+          // Ignore storage failures
+        }
+      } else {
+        setMcuOrderMode(mode);
+        try {
+          localStorage.setItem('acervocine_mcu_order', mode);
+        } catch {
+          // Ignore storage failures
+        }
+      }
+    },
+    [activeUniverse]
+  );
 
   const totalVisibleCount = filteredMovies.length + filteredSeries.length;
   const hasSavedRealDrive = drives.some((d) => d.kind !== 'sample-list');
@@ -2995,19 +3083,19 @@ export default function App() {
             </div>
           ) : (
             <>
-              {/* MCU ORDER MODE BAR */}
+              {/* UNIVERSE (MCU / DCU) ORDER MODE BAR */}
               {isMcuView && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#11141B] border border-white/[0.08] px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium text-slate-400 mr-1">
-                      Ordem para assistir no MCU:
+                      Ordem para assistir no {activeUniverseLabel}:
                     </span>
                     <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/[0.06]">
                       <button
                         type="button"
                         onClick={() => handleChangeMcuOrder('default')}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          mcuOrderMode === 'default'
+                          activeUniverseOrderMode === 'default'
                             ? 'bg-[#232836] text-white'
                             : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
                         }`}
@@ -3019,7 +3107,7 @@ export default function App() {
                         type="button"
                         onClick={() => handleChangeMcuOrder('release')}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          mcuOrderMode === 'release'
+                          activeUniverseOrderMode === 'release'
                             ? 'bg-amber-500 text-slate-950 font-semibold'
                             : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
                         }`}
@@ -3031,7 +3119,7 @@ export default function App() {
                         type="button"
                         onClick={() => handleChangeMcuOrder('chronological')}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          mcuOrderMode === 'chronological'
+                          activeUniverseOrderMode === 'chronological'
                             ? 'bg-amber-500 text-slate-950 font-semibold'
                             : 'text-slate-300 hover:text-white hover:bg-white/[0.05]'
                         }`}
@@ -3141,7 +3229,7 @@ export default function App() {
                               if (isSeriesEp && entry.seriesKey) {
                                 setSelectedSeriesKey(entry.seriesKey);
                               } else {
-                                setSelectedMovieId(entry.id);
+                                openMovieDetails(entry.id);
                               }
                             }}
                             className="mt-2.5 w-full text-left focus-visible:outline-none"
@@ -3164,14 +3252,14 @@ export default function App() {
                 </section>
               )}
 
-              {/* UNIFIED MCU ORDERED VIEW (CHRONOLOGICAL OR RELEASE) */}
+              {/* UNIFIED UNIVERSE (MCU / DCU) ORDERED VIEW (CHRONOLOGICAL OR RELEASE) */}
               {isMcuOrderedView ? (
                 <section className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
                     <h2 className="font-display text-base font-semibold text-white">
-                      {mcuOrderMode === 'chronological'
-                        ? 'MCU em Ordem Cronológica'
-                        : 'MCU em Ordem de Lançamento'}
+                      {activeUniverseOrderMode === 'chronological'
+                        ? `${activeUniverseLabel} em Ordem Cronológica`
+                        : `${activeUniverseLabel} em Ordem de Lançamento`}
                     </h2>
                     <span className="font-mono text-xs tabular-nums text-slate-400">
                       {mcuStats.owned} no acervo · {mcuStats.missing} faltando
@@ -3239,7 +3327,7 @@ export default function App() {
                                   {rule.title}
                                 </h3>
                                 <div className="mt-0.5 text-xs text-slate-500 tabular-nums truncate">
-                                  {mcuOrderMode === 'chronological'
+                                  {activeUniverseOrderMode === 'chronological'
                                     ? [order.timelinePeriod, releaseBadge, 'Faltando']
                                         .filter(Boolean)
                                         .join(' · ')
@@ -3393,7 +3481,7 @@ export default function App() {
                                   )}
                                 </h3>
                                 <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
-                                  {mcuOrderMode === 'chronological'
+                                  {activeUniverseOrderMode === 'chronological'
                                     ? [
                                         order.timelinePeriod,
                                         releaseBadge,
@@ -3426,7 +3514,7 @@ export default function App() {
                               </div>
                               <button
                                 type="button"
-                                onClick={() => setSelectedMovieId(movie.id)}
+                                onClick={() => openMovieDetails(movie.id)}
                                 className="relative z-10 w-full block text-left rounded-lg overflow-hidden shadow-[0_8px_20px_rgba(0,0,0,0.7)] ring-1 ring-white/[0.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                               >
                                 <PosterArtwork
@@ -3449,6 +3537,17 @@ export default function App() {
 
                               <div className="pointer-events-none absolute inset-0 z-20 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
                                 <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openMovieDetails(movie.id, 'cover');
+                                    }}
+                                    title="Trocar capa do filme"
+                                    className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
+                                  >
+                                    <ImagePlus className="h-3.5 w-3.5" />
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -3515,7 +3614,7 @@ export default function App() {
 
                             <button
                               type="button"
-                              onClick={() => setSelectedMovieId(movie.id)}
+                              onClick={() => openMovieDetails(movie.id)}
                               className="mt-2.5 w-full text-left focus-visible:outline-none"
                             >
                               <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
@@ -3530,7 +3629,7 @@ export default function App() {
                                 )}
                               </h3>
                               <div className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
-                                {mcuOrderMode === 'chronological'
+                                {activeUniverseOrderMode === 'chronological'
                                   ? [
                                       order.timelinePeriod,
                                       releaseBadge,
@@ -3551,15 +3650,17 @@ export default function App() {
                         <thead>
                           <tr className="border-b border-white/[0.08] text-xs font-medium text-slate-400">
                             <th className="py-3 px-4 w-20">
-                              {mcuOrderMode === 'chronological' ? 'Crono' : 'Ordem'}
+                              {activeUniverseOrderMode === 'chronological' ? 'Crono' : 'Ordem'}
                             </th>
                             <th className="py-3 px-3 w-20">Lanç.</th>
                             <th className="py-3 px-4">Título</th>
                             <th className="py-3 px-3">Tipo</th>
                             <th className="py-3 px-3">
-                              {mcuOrderMode === 'chronological' ? 'Linha do Tempo' : 'Ano'}
+                              {activeUniverseOrderMode === 'chronological' ? 'Linha do Tempo' : 'Ano'}
                             </th>
-                            <th className="py-3 px-3">Fase</th>
+                            <th className="py-3 px-3">
+                              {activeUniverse === 'dc' ? 'Era / Capítulo' : 'Fase'}
+                            </th>
                             <th className="py-3 px-4 text-right">Status / Ações</th>
                           </tr>
                         </thead>
@@ -3600,7 +3701,7 @@ export default function App() {
                                     {isSeriesRule ? 'Série' : 'Filme'}
                                   </td>
                                   <td className="py-2.5 px-3 font-mono text-xs tabular-nums text-slate-500">
-                                    {mcuOrderMode === 'chronological'
+                                    {activeUniverseOrderMode === 'chronological'
                                       ? order.timelinePeriod
                                       : rule.year}
                                   </td>
@@ -3630,7 +3731,7 @@ export default function App() {
                                 key={isSeries ? entry.series.seriesKey : entry.movie.id}
                                 onClick={() => {
                                   if (isSeries) setSelectedSeriesKey(entry.series.seriesKey);
-                                  else setSelectedMovieId(entry.movie.id);
+                                  else openMovieDetails(entry.movie.id);
                                 }}
                                 className="hover:bg-white/[0.03] cursor-pointer transition-colors"
                               >
@@ -3663,7 +3764,7 @@ export default function App() {
                                     : 'Filme'}
                                 </td>
                                 <td className="py-2.5 px-3 font-mono text-xs tabular-nums text-slate-300">
-                                  {mcuOrderMode === 'chronological'
+                                  {activeUniverseOrderMode === 'chronological'
                                     ? entry.order.timelinePeriod
                                     : year ?? entry.order.timelinePeriod}
                                 </td>
@@ -4002,7 +4103,7 @@ export default function App() {
                             <div className="relative">
                               <button
                                 type="button"
-                                onClick={() => setSelectedMovieId(movie.id)}
+                                onClick={() => openMovieDetails(movie.id)}
                                 className="w-full block text-left rounded-lg overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                               >
                                 <PosterArtwork
@@ -4025,6 +4126,17 @@ export default function App() {
 
                               <div className="pointer-events-none absolute inset-0 rounded-lg bg-gradient-to-t from-black/80 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col justify-between p-2.5">
                                 <div className="flex items-center justify-end gap-1.5 pointer-events-auto">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openMovieDetails(movie.id, 'cover');
+                                    }}
+                                    title="Trocar capa do filme"
+                                    className="p-1.5 rounded-md bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm transition-colors"
+                                  >
+                                    <ImagePlus className="h-3.5 w-3.5" />
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -4112,7 +4224,7 @@ export default function App() {
 
                             <button
                               type="button"
-                              onClick={() => setSelectedMovieId(movie.id)}
+                              onClick={() => openMovieDetails(movie.id)}
                               className="mt-2.5 w-full text-left focus-visible:outline-none"
                             >
                               <h3 className="font-display text-sm font-medium leading-snug break-words text-slate-100 group-hover:text-amber-300 transition-colors flex items-start gap-1.5">
@@ -4157,7 +4269,7 @@ export default function App() {
                           {filteredMovies.map((movie) => (
                             <tr
                               key={movie.id}
-                              onClick={() => setSelectedMovieId(movie.id)}
+                              onClick={() => openMovieDetails(movie.id)}
                               className="hover:bg-white/[0.03] cursor-pointer transition-colors"
                             >
                               <td className="py-2.5 px-4">
@@ -4205,6 +4317,14 @@ export default function App() {
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => openMovieDetails(movie.id, 'cover')}
+                                    title="Trocar capa do filme"
+                                    className="p-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white transition-colors"
+                                  >
+                                    <ImagePlus className="h-3.5 w-3.5" />
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -4323,8 +4443,13 @@ export default function App() {
       <MovieDetailModal
         key={selectedMovie?.id ?? 'none'}
         movie={selectedMovie}
-        onClose={() => setSelectedMovieId(null)}
+        initialTab={movieModalInitialTab}
+        onClose={() => {
+          setSelectedMovieId(null);
+          setMovieModalInitialTab('details');
+        }}
         onUpdateMovie={handleUpdateEntry}
+        onChangeCover={handleChangeMovieCover}
         onDeleteMovie={handleDeleteEntry}
         onPlayMovie={handlePlayMedia}
         onApplyCandidate={handleApplyMovieCandidate}
